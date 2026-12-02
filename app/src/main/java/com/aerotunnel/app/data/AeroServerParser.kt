@@ -84,7 +84,7 @@ object AeroServerParser {
 
     @Suppress("UNCHECKED_CAST")
     private fun parseRawXrayJson(text: String): AeroServer? {
-        val root = PureJsonParser(text).parseRootObject() ?: return null
+        val root = runCatching { PureJsonParser(text).parseRootObject() }.getOrNull() ?: return null
         val outbounds = root["outbounds"] as? List<Any?> ?: return null
         if (outbounds.isEmpty()) return null
 
@@ -146,7 +146,7 @@ object AeroServerParser {
 
     private fun parseVmessUri(uri: String): AeroServer? {
         val jsonStr = decodeBase64Flexible(uri.substringAfter("://")) ?: return null
-        val map = PureJsonParser(jsonStr).parseRootObject() ?: return null
+        val map = runCatching { PureJsonParser(jsonStr).parseRootObject() }.getOrNull() ?: return null
         val host = (map["add"] as? String)?.trim().orEmpty()
         val uuid = (map["id"] as? String)?.trim().orEmpty()
         if (host.isEmpty() || uuid.isEmpty()) return null

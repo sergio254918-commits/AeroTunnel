@@ -73,8 +73,8 @@ object AeroServerRepository {
 
     val defaultServers: List<AeroServer> = emptyList()
 
-    suspend fun syncServersFromFirestore(onLog: (String) -> Unit): List<AeroServer> {
-        return try {
+    suspend fun syncServersFromFirestore(onLog: (String) -> Unit): List<AeroServer> = withContext(Dispatchers.IO) {
+        return@withContext try {
             val db = FirebaseFirestore.getInstance()
             val snapshot = withTimeoutOrNull(4500L) {
                 db.collection("aerotunnel_servers").get().await()
@@ -82,12 +82,12 @@ object AeroServerRepository {
 
             if (snapshot == null) {
                 onLog("[Firestore] Sin respuesta de nube; usando tus nodos locales [OK]")
-                return emptyList()
+                return@withContext emptyList()
             }
 
             if (snapshot.isEmpty) {
                 onLog("[Firestore] Catálogo vacío; agrega o importa tu propio servidor [OK]")
-                return emptyList()
+                return@withContext emptyList()
             }
 
             val remote = snapshot.documents.mapNotNull { doc ->
@@ -160,8 +160,8 @@ object AeroServerRepository {
             } else {
                 emptyList()
             }
-        } catch (e: Exception) {
-            onLog("[Firestore] Modo local sin nodos remotos (agrega tu servidor) [OK]")
+        } catch (e: Throwable) {
+            onLog("[Firestore] Modo local sin nodos remotos (${e.javaClass.simpleName}) [OK]")
             emptyList()
         }
     }

@@ -25,6 +25,7 @@ class AeroPacketTapBridge(
     private val bridgeFd = FileDescriptor()
     private val xraySideFd = FileDescriptor()
     private val running = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
     private val tunWriteLock = Any()
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -35,14 +36,20 @@ class AeroPacketTapBridge(
 
     init {
         Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_DGRAM, 0, bridgeFd, xraySideFd)
-        runCatching {
-            Os.setsockoptInt(bridgeFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, 1024 * 1024)
-            Os.setsockoptInt(bridgeFd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, 1024 * 1024)
-            Os.setsockoptInt(xraySideFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, 1024 * 1024)
-            Os.setsockoptInt(xraySideFd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, 1024 * 1024)
+        try {
+            runCatching {
+                Os.setsockoptInt(bridgeFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, 1024 * 1024)
+                Os.setsockoptInt(bridgeFd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, 1024 * 1024)
+                Os.setsockoptInt(xraySideFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, 1024 * 1024)
+                Os.setsockoptInt(xraySideFd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, 1024 * 1024)
+            }
+            val duped = ParcelFileDescriptor.dup(xraySideFd)
+            xrayTunFd = duped.detachFd()
+        } catch (t: Throwable) {
+            runCatching { Os.close(bridgeFd) }
+            runCatching { Os.close(xraySideFd) }
+            throw t
         }
-        val duped = ParcelFileDescriptor.dup(xraySideFd)
-        xrayTunFd = duped.detachFd()
         // Xray usará xrayTunFd; podemos cerrar xraySideFd local sin afectar el dup.
         runCatching { Os.close(xraySideFd) }
     }
@@ -214,13 +221,18 @@ class AeroPacketTapBridge(
         }
     }
 
+    @Synchronized
     fun stop() {
-        running.set(false)
+        if (!closed.compareAndSet(false, true)) return
+        synchronized(tunWriteLock) {
+            running.set(false)
+        }
         AeroTrafficRepository.setTapBridgeActive(false)
         outboundJob?.cancel()
         inboundJob?.cancel()
         outboundJob = null
         inboundJob = null
+        runCatching { Os.shutdown(bridgeFd, OsConstants.SHUT_RDWR) }
         runCatching { Os.close(bridgeFd) }
         bridgeScope.cancel()
     }

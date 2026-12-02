@@ -791,14 +791,21 @@ fun AeroTunnelApp() {
                                             ).show()
                                             showServerSelector = true
                                         } else {
-                                            val prepareIntent = runCatching {
+                                            val prepareResult = runCatching {
                                                 VpnService.prepare(context)
-                                            }.getOrNull()
-                                            if (prepareIntent != null) {
-                                                addLog("Solicitando autorización VpnService del sistema...")
-                                                vpnPermissionLauncher.launch(prepareIntent)
+                                            }
+                                            if (prepareResult.isFailure) {
+                                                val msg = "✗ El sistema bloqueó VpnService.prepare: ${prepareResult.exceptionOrNull()?.message ?: "no disponible"}"
+                                                addLog(msg)
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             } else {
-                                                launchVpnServiceConnect()
+                                                val prepareIntent = prepareResult.getOrNull()
+                                                if (prepareIntent != null) {
+                                                    addLog("Solicitando autorización VpnService del sistema...")
+                                                    vpnPermissionLauncher.launch(prepareIntent)
+                                                } else {
+                                                    launchVpnServiceConnect()
+                                                }
                                             }
                                         }
                                     },
@@ -1224,9 +1231,13 @@ fun AeroTunnelApp() {
                                     },
                                     onImportArg = {
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+                                        val clipText = clipboard.primaryClip
+                                            ?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)
+                                            ?.text
+                                            ?.toString()
                                         val imported = (if (!clipText.isNullOrBlank()) AeroProfile.fromArgJson(clipText) else null)
-                                            ?: prefs.readExportedArgFile()
+                                            ?: runCatching { prefs.readExportedArgFile() }.getOrNull()
                                         if (imported != null) {
                                             applyImportedProfile(imported, "portapapeles/local")
                                         } else {

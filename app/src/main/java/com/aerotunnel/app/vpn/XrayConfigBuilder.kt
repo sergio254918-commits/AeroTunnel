@@ -257,6 +257,14 @@ object XrayConfigBuilder {
                 }
                 """.trimIndent()
             )
+            add(
+                """
+                {
+                  "tag": "dns-out",
+                  "protocol": "dns"
+                }
+                """.trimIndent()
+            )
             if (enableTlsFragment) {
                 add(
                     """
@@ -276,21 +284,35 @@ object XrayConfigBuilder {
             }
         }
 
+        val forceTcpDns = (localUpstreamSocksPort != null && localUpstreamSocksPort > 0) ||
+            (localUpstreamHttpPort != null && localUpstreamHttpPort > 0)
+        val cleanPrimaryIp = dnsPrimary.trim().takeIf {
+            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
+        } ?: "1.1.1.1"
+        val cleanSecondaryIp = dnsSecondary.trim().takeIf {
+            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
+        } ?: "1.0.0.1"
+
         val dnsServers = buildList {
-            if (dnsMode.equals("DOH", ignoreCase = true)) {
+            if (dnsMode.equals("DOH", ignoreCase = true) || dnsPrimary.startsWith("https://", ignoreCase = true)) {
                 val dohUrl = when {
                     dnsPrimary.startsWith("https://", ignoreCase = true) -> dnsPrimary
-                    dnsPrimary == "8.8.8.8" || dnsPrimary == "8.8.4.4" -> "https://dns.google/dns-query"
-                    dnsPrimary == "9.9.9.9" || dnsPrimary == "149.112.112.112" -> "https://dns.quad9.net/dns-query"
-                    dnsPrimary == "94.140.14.14" || dnsPrimary == "94.140.15.15" -> "https://dns.adguard-dns.com/dns-query"
+                    cleanPrimaryIp == "8.8.8.8" || cleanPrimaryIp == "8.8.4.4" -> "https://dns.google/dns-query"
+                    cleanPrimaryIp == "9.9.9.9" || cleanPrimaryIp == "149.112.112.112" -> "https://dns.quad9.net/dns-query"
+                    cleanPrimaryIp == "94.140.14.14" || cleanPrimaryIp == "94.140.15.15" -> "https://dns.adguard-dns.com/dns-query"
                     else -> "https://1.1.1.1/dns-query"
                 }
                 add("\"${esc(dohUrl)}\"")
+            } else if (forceTcpDns) {
+                add("\"tcp://${esc(cleanPrimaryIp)}:53\"")
+                if (cleanSecondaryIp != cleanPrimaryIp) {
+                    add("\"tcp://${esc(cleanSecondaryIp)}:53\"")
+                }
             } else {
-                add("\"${esc(dnsPrimary.ifBlank { "1.1.1.1" })}\"")
-            }
-            if (dnsSecondary.isNotBlank() && dnsSecondary != dnsPrimary) {
-                add("\"${esc(dnsSecondary)}\"")
+                add("\"${esc(cleanPrimaryIp)}\"")
+                if (cleanSecondaryIp != cleanPrimaryIp) {
+                    add("\"${esc(cleanSecondaryIp)}\"")
+                }
             }
         }.joinToString(", ")
 
@@ -319,12 +341,32 @@ object XrayConfigBuilder {
                     """.trimIndent()
                 )
             }
+            if (enableTunInbound && !localInspectorMode) {
+                add(
+                    """
+                    {
+                      "type": "field",
+                      "inboundTag": ["tun-in"],
+                      "port": 53,
+                      "outboundTag": "dns-out"
+                    }
+                    """.trimIndent()
+                )
+            }
             if (bypassLan && !localInspectorMode) {
                 add(
                     """
                     {
                       "type": "field",
-                      "ip": ["geoip:private"],
+                      "ip": [
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "127.0.0.0/8",
+                        "169.254.0.0/16",
+                        "fc00::/7",
+                        "fe80::/10"
+                      ],
                       "outboundTag": "direct"
                     }
                     """.trimIndent()

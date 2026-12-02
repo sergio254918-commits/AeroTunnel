@@ -13,13 +13,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.DataInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.Locale
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -32,6 +35,9 @@ class SshTunnelManager {
 
     @Volatile
     private var socksServerSocket: ServerSocket? = null
+
+    private val activeClientSockets: MutableSet<Socket> =
+        Collections.synchronizedSet(HashSet())
 
     private var socksScope: CoroutineScope? = null
     private var socksAcceptJob: Job? = null
@@ -124,57 +130,84 @@ class SshTunnelManager {
                         }
 
                         val raw = Socket()
-                        protectSocket(raw)
-                        raw.connect(InetSocketAddress(tcpTargetHost, tcpTargetPort), 8500)
-                        raw.soTimeout = 12_000
+                        if (!protectSocket(raw)) {
+                            runCatching { raw.close() }
+                            throw IOException("VpnService.protect falló para el socket SSH")
+                        }
+                        try {
+                            raw.connect(InetSocketAddress(tcpTargetHost, tcpTargetPort), 8500)
+                            raw.soTimeout = 12_000
 
-                        return when (effectiveMode) {
-                            "SSH_SSL" -> {
-                                val targetSni = sniHost.trim().ifBlank { h }
-                                val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
-                                onLog("[SSH+SSL] TLS ${ssl.session.protocol} conectado (SNI: $targetSni)")
-                                ssl
-                            }
-                            "SSH_PAYLOAD", "SSH_PROXY_PAYLOAD" -> {
-                                val chunks = NetworkTools.expandPayload(
-                                    rawPayload = rawPayload,
-                                    serverHost = h,
-                                    serverPort = p,
-                                    sniHost = sniHost,
-                                    proxyUser = remoteProxyUser,
-                                    proxyPass = remoteProxyPass
-                                )
-                                val useDelay = NetworkTools.hasDelaySplit(rawPayload)
-                                sendPayloadChunks(raw.getOutputStream(), chunks, useDelay)
-                                val statusBlock = readUntilDoubleCrlf(raw.getInputStream())
-                                val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
-                                if (firstLine.isNotBlank()) {
-                                    onLog("[$effectiveMode] Respuesta: $firstLine")
+                            return when (effectiveMode) {
+                                "SSH_SSL" -> {
+                                    val targetSni = sniHost.trim().ifBlank { h }
+                                    val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
+                                    onLog("[SSH+SSL] TLS ${ssl.session.protocol} conectado (SNI: $targetSni)")
+                                    ssl
                                 }
-                                raw
-                            }
-                            "SSH_SSL_PAYLOAD" -> {
-                                val targetSni = sniHost.trim().ifBlank { tcpTargetHost }
-                                val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
-                                onLog("[SSH+SSL+Payload] TLS ${ssl.session.protocol} (SNI: $targetSni)")
-                                val chunks = NetworkTools.expandPayload(
-                                    rawPayload = rawPayload,
-                                    serverHost = h,
-                                    serverPort = p,
-                                    sniHost = targetSni,
-                                    proxyUser = remoteProxyUser,
-                                    proxyPass = remoteProxyPass
-                                )
-                                val useDelay = NetworkTools.hasDelaySplit(rawPayload)
-                                sendPayloadChunks(ssl.getOutputStream(), chunks, useDelay)
-                                val statusBlock = readUntilDoubleCrlf(ssl.getInputStream())
-                                val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
-                                if (firstLine.isNotBlank()) {
-                                    onLog("[SSH+SSL+Payload] Respuesta: $firstLine")
+                                "SSH_PAYLOAD", "SSH_PROXY_PAYLOAD" -> {
+                                    val chunks = NetworkTools.expandPayload(
+                                        rawPayload = rawPayload,
+                                        serverHost = h,
+                                        serverPort = p,
+                                        sniHost = sniHost,
+                                        proxyUser = remoteProxyUser,
+                                        proxyPass = remoteProxyPass
+                                    )
+                                    val useDelay = NetworkTools.hasDelaySplit(rawPayload)
+                                    sendPayloadChunks(raw.getOutputStream(), chunks, useDelay)
+                                    val pbIn = PushbackInputStream(raw.getInputStream(), 8)
+                                    val statusBlock = readHttpReplyOrPreserveSshBanner(pbIn)
+                                    val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
+                                    if (firstLine.isNotBlank()) {
+                                        onLog("[$effectiveMode] Respuesta: $firstLine")
+                                        if (firstLine.startsWith("HTTP/", ignoreCase = true) &&
+                                            !firstLine.contains(" 200") &&
+                                            !firstLine.contains(" 101")
+                                        ) {
+                                            throw IOException("Proxy/Payload rechazado: $firstLine")
+                                        }
+                                    }
+                                    wrapSocketWithInputStream(raw, pbIn)
                                 }
-                                ssl
+                                "SSH_SSL_PAYLOAD" -> {
+                                    val targetSni = sniHost.trim().ifBlank { tcpTargetHost }
+                                    val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
+                                    onLog("[SSH+SSL+Payload] TLS ${ssl.session.protocol} (SNI: $targetSni)")
+                                    try {
+                                        val chunks = NetworkTools.expandPayload(
+                                            rawPayload = rawPayload,
+                                            serverHost = h,
+                                            serverPort = p,
+                                            sniHost = targetSni,
+                                            proxyUser = remoteProxyUser,
+                                            proxyPass = remoteProxyPass
+                                        )
+                                        val useDelay = NetworkTools.hasDelaySplit(rawPayload)
+                                        sendPayloadChunks(ssl.getOutputStream(), chunks, useDelay)
+                                        val pbIn = PushbackInputStream(ssl.getInputStream(), 8)
+                                        val statusBlock = readHttpReplyOrPreserveSshBanner(pbIn)
+                                        val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
+                                        if (firstLine.isNotBlank()) {
+                                            onLog("[SSH+SSL+Payload] Respuesta: $firstLine")
+                                            if (firstLine.startsWith("HTTP/", ignoreCase = true) &&
+                                                !firstLine.contains(" 200") &&
+                                                !firstLine.contains(" 101")
+                                            ) {
+                                                throw IOException("Proxy/SSL Payload rechazado: $firstLine")
+                                            }
+                                        }
+                                        wrapSocketWithInputStream(ssl, pbIn)
+                                    } catch (err: Throwable) {
+                                        runCatching { ssl.close() }
+                                        throw err
+                                    }
+                                }
+                                else -> raw // SSH_DIRECT
                             }
-                            else -> raw // SSH_DIRECT
+                        } catch (t: Throwable) {
+                            runCatching { raw.close() }
+                            throw t
                         }
                     }
 
@@ -220,9 +253,14 @@ class SshTunnelManager {
                     } catch (_: Exception) {
                         break
                     }
+                    activeClientSockets.add(client)
                     launch {
-                        runCatching { handleSocks5Client(client) }
-                        runCatching { client.close() }
+                        try {
+                            runCatching { handleSocks5Client(client) }
+                        } finally {
+                            activeClientSockets.remove(client)
+                            runCatching { client.close() }
+                        }
                     }
                 }
             }
@@ -235,6 +273,10 @@ class SshTunnelManager {
     fun stopLocalSocks5Server() {
         runCatching { socksServerSocket?.close() }
         socksServerSocket = null
+        synchronized(activeClientSockets) {
+            activeClientSockets.forEach { sock -> runCatching { sock.close() } }
+            activeClientSockets.clear()
+        }
         socksAcceptJob?.cancel()
         socksAcceptJob = null
         socksScope?.coroutineContext?.get(Job)?.cancel()
@@ -307,23 +349,27 @@ class SshTunnelManager {
             client.soTimeout = 0
             output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
-            relayChannel(client.getInputStream(), output, channel.inputStream, channel.outputStream)
+            relayChannel(client, channel)
         } finally {
             runCatching { channel.disconnect() }
         }
     }
 
     private suspend fun relayChannel(
-        clientIn: InputStream,
-        clientOut: OutputStream,
-        chIn: InputStream,
-        chOut: OutputStream
+        client: Socket,
+        channel: ChannelDirectTCPIP
     ) = coroutineScope {
+        val clientIn = client.getInputStream()
+        val clientOut = client.getOutputStream()
+        val chIn = channel.inputStream
+        val chOut = channel.outputStream
         val j1 = launch(Dispatchers.IO) {
             copyStream(clientIn, chOut)
+            runCatching { chOut.close() }
         }
         val j2 = launch(Dispatchers.IO) {
             copyStream(chIn, clientOut)
+            runCatching { client.shutdownOutput() }
         }
         j1.join()
         j2.join()
@@ -346,13 +392,17 @@ class SshTunnelManager {
     fun openDirectChannel(targetHost: String, targetPort: Int): ChannelDirectTCPIP? {
         val s = session ?: return null
         if (!s.isConnected) return null
-        return runCatching {
-            val ch = s.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        var ch: ChannelDirectTCPIP? = null
+        return try {
+            ch = s.openChannel("direct-tcpip") as ChannelDirectTCPIP
             ch.setHost(targetHost)
             ch.setPort(targetPort)
             ch.connect(8000)
             ch
-        }.getOrNull()
+        } catch (_: Exception) {
+            runCatching { ch?.disconnect() }
+            null
+        }
     }
 
     fun disconnect() {
@@ -362,13 +412,38 @@ class SshTunnelManager {
     }
 
     private fun upgradeToTls(raw: Socket, targetSni: String, port: Int): SSLSocket {
+        val cleanSni = targetSni.substringBefore(';').trim()
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val ssl = sslFactory.createSocket(raw, targetSni, port, true) as SSLSocket
-        val params = ssl.sslParameters
-        params.serverNames = listOf(SNIHostName(targetSni))
-        ssl.sslParameters = params
+        val ssl = sslFactory.createSocket(raw, cleanSni.ifBlank { "localhost" }, port, true) as SSLSocket
+        if (isValidSniHostname(cleanSni)) {
+            runCatching {
+                val params = ssl.sslParameters
+                params.serverNames = listOf(SNIHostName(cleanSni))
+                ssl.sslParameters = params
+            }
+        }
         ssl.startHandshake()
         return ssl
+    }
+
+    private fun isValidSniHostname(host: String): Boolean {
+        if (host.isBlank() || host.contains(':') || host.contains('/')) return false
+        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        return !ipv4Regex.matches(host)
+    }
+
+    private fun wrapSocketWithInputStream(delegate: Socket, customIn: InputStream): Socket {
+        return object : Socket() {
+            override fun getInputStream(): InputStream = customIn
+            override fun getOutputStream(): OutputStream = delegate.getOutputStream()
+            override fun close() = delegate.close()
+            override fun isClosed(): Boolean = delegate.isClosed
+            override fun isConnected(): Boolean = delegate.isConnected
+            override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+            override fun getSoTimeout(): Int = delegate.soTimeout
+            override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
+            override fun setKeepAlive(on: Boolean) { delegate.keepAlive = on }
+        }
     }
 
     private fun sendPayloadChunks(out: OutputStream, chunks: List<String>, useDelaySplit: Boolean) {
@@ -379,6 +454,24 @@ class SshTunnelManager {
                 Thread.sleep(if (useDelaySplit) 250L else 35L)
             }
         }
+    }
+
+    private fun readHttpReplyOrPreserveSshBanner(pbIn: PushbackInputStream): String {
+        val prefix = ByteArray(4)
+        var n = 0
+        while (n < 4) {
+            val b = pbIn.read()
+            if (b == -1) break
+            prefix[n++] = b.toByte()
+        }
+        if (n <= 0) return ""
+        val head = String(prefix, 0, n, Charsets.ISO_8859_1)
+        if (head.startsWith("SSH-", ignoreCase = false)) {
+            pbIn.unread(prefix, 0, n)
+            return ""
+        }
+        pbIn.unread(prefix, 0, n)
+        return readUntilDoubleCrlf(pbIn)
     }
 
     private fun readUntilDoubleCrlf(input: InputStream): String {

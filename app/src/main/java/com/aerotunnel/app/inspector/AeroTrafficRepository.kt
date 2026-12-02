@@ -94,6 +94,7 @@ object AeroTrafficRepository {
     private val connectionMap = ConcurrentHashMap<String, CapturedConnection>()
     private val ipToDomainCache = ConcurrentHashMap<String, String>()
     private val uidToAppCache = ConcurrentHashMap<Int, Pair<String, String>>()
+    private val flowUidCache = ConcurrentHashMap<String, Int>()
     private val httpDeque = ConcurrentLinkedDeque<CapturedHttpEntry>()
     private val connLastHttpId = ConcurrentHashMap<String, String>()
 
@@ -156,6 +157,12 @@ object AeroTrafficRepository {
             return Triple(-1, "Sistema / Kernel", "")
         }
 
+        val flowKey = "$protocol|$srcIp:$srcPort|$dstIp:$dstPort"
+        flowUidCache[flowKey]?.let { cachedUid ->
+            if (cachedUid < 0) return Triple(-1, "Sistema / Kernel", "")
+            uidToAppCache[cachedUid]?.let { return Triple(cachedUid, it.first, it.second) }
+        }
+
         val uid = runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@runCatching -1
@@ -165,6 +172,11 @@ object AeroTrafficRepository {
                 InetSocketAddress(dstIp, dstPort)
             )
         }.getOrDefault(-1)
+
+        if (flowUidCache.size > 4096) {
+            flowUidCache.clear()
+        }
+        flowUidCache[flowKey] = uid
 
         if (uid < 0) {
             return Triple(-1, "Sistema / Kernel", "")
