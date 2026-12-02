@@ -1,4 +1,8 @@
-# AeroTunnel Pro (`com.aerotunnel.app`)
+<p align="center">
+  <img src="app/src/main/res/drawable/icono_globo_marca.png" alt="AeroTunnel Pro" width="140" />
+</p>
+
+<h1 align="center">AeroTunnel Pro (<code>com.aerotunnel.app</code>)</h1>
 
 Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose** con arquitectura híbrida de túneles reales sobre **`Xray-core` (`libv2ray.aar`)**, **`JSch` (`SSH + Payloads HTTP/SSL`)** y un puente de inspección de paquetes en tiempo real (**TapBridge L3/L4/L7 + Firewall + PCAP**).
 
