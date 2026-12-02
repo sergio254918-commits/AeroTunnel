@@ -92,8 +92,6 @@ object AeroServerRepository {
 
             val remote = snapshot.documents.mapNotNull { doc ->
                 if (doc.id in DEMO_SERVER_IDS) {
-                    // Limpiar nodos demo antiguos si quedaron guardados en Firestore
-                    runCatching { db.collection("aerotunnel_servers").document(doc.id).delete() }
                     return@mapNotNull null
                 }
                 val proto = doc.getString("protocol") ?: "DIRECT"
@@ -127,7 +125,7 @@ object AeroServerRepository {
                     grpcMode = doc.getString("grpcMode") ?: "gun",
                     tls = doc.getBoolean("tls") ?: true,
                     sni = doc.getString("sni") ?: "",
-                    allowInsecure = doc.getBoolean("allowInsecure") ?: true,
+                    allowInsecure = doc.getBoolean("allowInsecure") ?: false,
                     realityPublicKey = doc.getString("realityPublicKey") ?: "",
                     realityShortId = doc.getString("realityShortId") ?: "",
                     realityFingerprint = doc.getString("realityFingerprint") ?: "chrome",
@@ -175,64 +173,5 @@ object AeroServerRepository {
                     }
                 }
             }.getOrDefault(-1L)
-        }
-
-    suspend fun pushCustomServerToFirestore(server: AeroServer): Boolean =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val db = FirebaseFirestore.getInstance()
-                withTimeoutOrNull(4000L) {
-                    db.collection("aerotunnel_servers")
-                        .document(server.id)
-                        .set(
-                            mapOf(
-                                "id" to server.id,
-                                "name" to server.name,
-                                "host" to server.host,
-                                "port" to server.port,
-                                "recommendedMethod" to server.recommendedMethod,
-                                "flagTopHex" to server.flagTopHex,
-                                "flagMidHex" to server.flagMidHex,
-                                "flagBotHex" to server.flagBotHex,
-                                "protocol" to server.protocol,
-                                "username" to server.username,
-                                "password" to server.password,
-                                "uuid" to server.uuid,
-                                "alterId" to server.alterId,
-                                "security" to server.security,
-                                "network" to server.network,
-                                "path" to server.path,
-                                "grpcMode" to server.grpcMode,
-                                "tls" to server.tls,
-                                "sni" to server.sni,
-                                "allowInsecure" to server.allowInsecure,
-                                "realityPublicKey" to server.realityPublicKey,
-                                "realityShortId" to server.realityShortId,
-                                "realityFingerprint" to server.realityFingerprint,
-                                "flow" to server.flow,
-                                "obfsType" to server.obfsType,
-                                "obfsPassword" to server.obfsPassword,
-                                "portHopping" to server.portHopping,
-                                "upMbps" to server.upMbps,
-                                "downMbps" to server.downMbps,
-                                "alpn" to server.alpn,
-                                "remoteProxyHost" to server.remoteProxyHost,
-                                "remoteProxyPort" to server.remoteProxyPort,
-                                "remoteProxyUser" to server.remoteProxyUser,
-                                "remoteProxyPass" to server.remoteProxyPass,
-                                "sshPrivateKey" to server.sshPrivateKey,
-                                "sshCompression" to server.sshCompression,
-                                "udpgwPort" to server.udpgwPort,
-                                "httpHostHeader" to server.httpHostHeader,
-                                "realitySpiderX" to server.realitySpiderX,
-                                "muxEnabled" to server.muxEnabled,
-                                "muxConcurrency" to server.muxConcurrency,
-                                "customXrayJson" to server.customXrayJson,
-                                "slowDnsResolver" to server.slowDnsResolver
-                            )
-                        )
-                        .await()
-                } != null
-            }.getOrDefault(false)
         }
 }

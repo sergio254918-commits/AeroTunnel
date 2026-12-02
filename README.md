@@ -106,10 +106,16 @@ adb -s 192.168.240.112:5555 install -r AeroTunnel-Pro-v1.0.apk
 
 ---
 
-## 6. Seguridad y Control de Versiones
+## 6. Seguridad, Privacidad y Control de Versiones
 
-- `android:allowBackup="false"` en `AndroidManifest.xml` para evitar respaldo automático de credenciales locales.
-- `.gitignore` excluye `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore`, `*.apk`, `build/`, `.gradle/` y `.idea/`, manteniendo versionado `app/libs/libv2ray.aar`.
+- **Respaldo y credenciales:** `android:allowBackup="false"` en `AndroidManifest.xml` y exclusión explícita de `aerotunnel_prefs.xml` en `backup_rules.xml` y `data_extraction_rules.xml`.
+- **TLS seguro por defecto:** `allowInsecure = false` por defecto en todos los parsers y en el alta de nodos; `SshTunnelManager` activa `endpointIdentificationAlgorithm = "HTTPS"` sobre TLS.
+- **Servicios locales restringidos:** `AeroPcapOverIpServer` enlaza exclusivamente en `127.0.0.1`; `AeroWifiProxyServer` rechaza clientes fuera de redes privadas/loopback (`RFC 1918`) y se detiene al cerrar la VPN.
+- **Perfiles `.arg`:** El empaquetado `.arg` v5 usa AES-256-GCM con semilla de aplicación para ofuscación/portabilidad de perfiles; no debe considerarse un almacén criptográfico inviolable frente a ingeniería inversa del APK.
+- **Aviso de Privacidad (Inspector PCAP/HAR):** Cuando el usuario activa el modo Inspector, Firewall o grabación `.pcap`, la app procesa cabeceras de paquetes (IP, puertos, DNS, SNI TLS y cabeceras HTTP) **100% de forma local en el dispositivo**. No se envían capturas ni credenciales de nodos a servidores externos ni a Firestore.
+- **Verificación de binario nativo (`app/libs/libv2ray.aar`):**
+  - SHA-256: `cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155`
+- **Git hygiene:** `.gitignore` excluye `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore`, `*.apk`, `build/`, `.gradle/` y `.idea/`.
 
 ---
 

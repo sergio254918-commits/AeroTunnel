@@ -245,7 +245,7 @@ object AeroPcapOverIpServer {
                     }
                 }
             }
-            onLog("[PCAP-over-IP] Servidor activo en 0.0.0.0:$boundPort (Wireshark listo) [OK]")
+            onLog("[PCAP-over-IP] Servidor activo en 127.0.0.1:$boundPort (solo local / adb forward) [OK]")
             boundPort
         } catch (e: Exception) {
             _isRunning.value = false

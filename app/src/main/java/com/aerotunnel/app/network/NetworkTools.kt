@@ -228,6 +228,11 @@ object NetworkTools {
                         } catch (_: Exception) {
                             break
                         }
+                        val remoteAddr = client.inetAddress
+                        if (remoteAddr == null || (!remoteAddr.isLoopbackAddress && !remoteAddr.isSiteLocalAddress)) {
+                            runCatching { client.close() }
+                            continue
+                        }
                         launch {
                             _connectedClients.update { it + 1 }
                             try {

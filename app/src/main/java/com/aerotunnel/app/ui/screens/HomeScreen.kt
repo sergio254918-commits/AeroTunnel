@@ -1516,7 +1516,7 @@ fun AeroServerSelectorDialog(
                                                 path = newPath.trim().ifBlank { "/vmess" },
                                                 tls = newTls,
                                                 sni = newSni.trim().ifBlank { cleanHost },
-                                                allowInsecure = true,
+                                                allowInsecure = false,
                                                 wgPrivateKey = newWgPriv.trim(),
                                                 wgPublicKey = newWgPub.trim(),
                                                 wgAddress = newWgAddr.trim().ifBlank { "10.66.66.2/32" },

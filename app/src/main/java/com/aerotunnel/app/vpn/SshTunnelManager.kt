@@ -419,6 +419,7 @@ class SshTunnelManager {
             runCatching {
                 val params = ssl.sslParameters
                 params.serverNames = listOf(SNIHostName(cleanSni))
+                params.endpointIdentificationAlgorithm = "HTTPS"
                 ssl.sslParameters = params
             }
         }

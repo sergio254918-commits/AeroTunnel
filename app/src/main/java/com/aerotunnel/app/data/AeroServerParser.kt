@@ -240,7 +240,7 @@ object AeroServerParser {
             grpcMode = grpcMode,
             tls = tls,
             sni = sni,
-            allowInsecure = (queryParams["allowInsecure"] ?: "1") != "0",
+            allowInsecure = (queryParams["allowInsecure"] ?: "0") == "1",
             realityPublicKey = queryParams["pbk"].orEmpty(),
             realityShortId = queryParams["sid"].orEmpty(),
             realityFingerprint = (queryParams["fp"] ?: "chrome").ifBlank { "chrome" },
@@ -281,7 +281,7 @@ object AeroServerParser {
         val obfs = query["obfs"].orEmpty()
         val obfsPwd = (query["obfs-password"] ?: query["obfsParam"]).orEmpty()
         val mport = (query["mport"] ?: inlineHop).orEmpty()
-        val insecure = (query["insecure"] ?: "1") != "0"
+        val insecure = (query["insecure"] ?: "0") == "1"
         val name = parsed.fragment?.let {
             runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
         }?.trim().orEmpty().ifBlank { "Hysteria2 • $host" }
@@ -345,7 +345,7 @@ object AeroServerParser {
             network = transportProto,
             tls = true,
             sni = sni,
-            allowInsecure = (query["insecure"] ?: "1") != "0",
+            allowInsecure = (query["insecure"] ?: "0") == "1",
             obfsType = if (obfsPwd.isNotBlank()) "xplus" else "",
             obfsPassword = obfsPwd,
             portHopping = mport,
@@ -638,7 +638,7 @@ object AeroServerParser {
                     grpcMode = grpcMode,
                     tls = useTls,
                     sni = host,
-                    allowInsecure = true
+                    allowInsecure = false
                 )
             }
             cipher.isNotEmpty() && pass.isNotEmpty() -> {
