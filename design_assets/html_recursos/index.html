@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AERO TUNNEL PRO — Sistema de Diseño Frutiger Aero</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Exo+2:ital,wght@0,600;0,700;0,800;0,900;1,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    :root {
+      --ocean-top: #023E73;
+      --ocean-mid: #0578A6;
+      --ocean-bot: #011C38;
+      --cyan-aero-start: #00F0FF;
+      --cyan-aero-end: #38FFD6;
+      --green-frutiger-start: #5CE614;
+      --green-frutiger-end: #089E45;
+      --font-brand: 'Exo 2', sans-serif;
+      --font-mono: 'JetBrains Mono', monospace;
+      --font-sans: 'Inter', sans-serif;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0; min-height: 100vh; font-family: var(--font-sans); color: #FFFFFF;
+      background: linear-gradient(180deg, #023E73 0%, #0578A6 50%, #011C38 100%);
+      background-attachment: fixed; overflow-x: hidden; position: relative;
+    }
+    .ocean-caustics {
+      position: fixed; inset: 0; pointer-events: none; z-index: 0;
+      background:
+        radial-gradient(ellipse 80% 50% at 20% 0%, rgba(0, 240, 255, 0.28) 0%, transparent 65%),
+        radial-gradient(ellipse 70% 45% at 85% 10%, rgba(56, 255, 214, 0.22) 0%, transparent 60%),
+        radial-gradient(circle at 50% 60%, rgba(5, 120, 166, 0.35) 0%, transparent 75%);
+    }
+    .light-rays {
+      position: fixed; top: -20%; left: -10%; width: 120%; height: 85%; pointer-events: none; z-index: 0;
+      opacity: 0.35;
+      background: repeating-linear-gradient(105deg, rgba(255,255,255,0) 0px, rgba(255,255,255,0) 45px, rgba(0,240,255,0.14) 75px, rgba(255,255,255,0) 110px);
+      filter: blur(18px); transform-origin: top center; animation: raysSway 14s ease-in-out infinite alternate;
+    }
+    @keyframes raysSway { 0% { transform: rotate(-2deg) scaleX(1); } 100% { transform: rotate(2deg) scaleX(1.04); } }
+    .bg-bubbles { position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden; }
+    .floating-bubble {
+      position: absolute; bottom: -80px; border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, rgba(255,255,255,0.75) 0%, rgba(255,255,255,0.15) 35%, rgba(0,240,255,0.12) 70%, rgba(255,255,255,0.45) 100%);
+      box-shadow: inset 0 2px 4px rgba(255,255,255,0.8), 0 4px 12px rgba(0,24,51,0.25);
+      border: 1px solid rgba(255,255,255,0.45); animation: floatUp linear infinite;
+    }
+    @keyframes floatUp {
+      0% { transform: translateY(0) translateX(0) scale(0.95); opacity: 0; }
+      10% { opacity: 0.75; }
+      50% { transform: translateY(-50vh) translateX(14px) scale(1.02); }
+      90% { opacity: 0.65; }
+      100% { transform: translateY(-115vh) translateX(-10px) scale(1); opacity: 0; }
+    }
+
+    .aero-glass {
+      position: relative;
+      background: linear-gradient(180deg, rgba(0,212,255,0.25) 0%, rgba(0,68,119,0.40) 100%), rgba(255,255,255,0.15);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      box-shadow: inset 0 2px 3px rgba(255,255,255,0.60), 0 8px 16px rgba(0,24,51,0.50);
+      border: 1.5px solid rgba(255,255,255,0.55);
+    }
+    .aero-glass::before {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px;
+      background: linear-gradient(135deg, rgba(255,255,255,0.85) 0%, rgba(0,229,255,0.30) 50%, rgba(255,255,255,0.65) 100%);
+      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+      -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none;
+    }
+    .glossy-overlay { position: relative; overflow: hidden; }
+    .glossy-overlay::after {
+      content: ""; position: absolute; top: 1px; left: 4%; right: 4%; height: 50%;
+      border-radius: 999px 999px 50% 50% / 100% 100% 35% 35%;
+      background: linear-gradient(180deg, rgba(255,255,255,0.65) 0%, rgba(255,255,255,0.0) 100%);
+      pointer-events: none;
+    }
+    .water-droplet {
+      position: absolute; border-radius: 50% 50% 50% 45%;
+      background: radial-gradient(circle at 32% 28%, rgba(255,255,255,0.92) 0%, rgba(255,255,255,0.25) 28%, rgba(0,212,255,0.15) 68%, rgba(0,24,51,0.45) 100%);
+      box-shadow: inset 0 1px 2px rgba(255,255,255,0.95), 0 2px 3px rgba(0,18,40,0.55);
+      pointer-events: none; z-index: 5;
+    }
+    .brand-font { font-family: var(--font-brand); }
+    .mono-font { font-family: var(--font-mono); }
+
+    .phone-chassis {
+      width: 100%; max-width: 408px; padding: 9px; border-radius: 40px;
+      background: linear-gradient(145deg, #2b5876 0%, #0d253f 45%, #1e4d6b 100%);
+      box-shadow: 0 28px 65px rgba(0,12,28,0.78), 0 0 0 1.5px rgba(255,255,255,0.35), inset 0 2px 5px rgba(255,255,255,0.55);
+      position: relative;
+    }
+    .phone-screen {
+      width: 100%; height: 844px; border-radius: 32px; overflow: hidden; position: relative;
+      display: flex; flex-direction: column;
+      background: linear-gradient(180deg, #023E73 0%, #0578A6 48%, #011C38 100%);
+      box-shadow: inset 0 0 24px rgba(0,18,40,0.65);
+    }
+    .phone-wave-bg { position: absolute; inset: 0; pointer-events: none; z-index: 0; opacity: 0.7; }
+    .screen-scroll::-webkit-scrollbar { width: 4px; }
+    .screen-scroll::-webkit-scrollbar-track { background: transparent; }
+    .screen-scroll::-webkit-scrollbar-thumb { background: rgba(0,240,255,0.35); border-radius: 999px; }
+
+    .connect-orb-wrapper { position: relative; width: 176px; height: 176px; display: flex; align-items: center; justify-content: center; }
+    .orb-pulse-ring {
+      position: absolute; inset: -10px; border-radius: 50%; border: 2px solid rgba(0,240,255,0.55);
+      box-shadow: 0 0 22px rgba(0,240,255,0.45), inset 0 0 16px rgba(56,255,214,0.35);
+      animation: orbPulse 2.8s ease-out infinite; pointer-events: none;
+    }
+    .orb-pulse-ring.connected {
+      border-color: rgba(92,230,20,0.75);
+      box-shadow: 0 0 28px rgba(92,230,20,0.65), inset 0 0 20px rgba(77,255,136,0.45);
+      animation-duration: 1.8s;
+    }
+    @keyframes orbPulse {
+      0% { transform: scale(0.94); opacity: 0.85; }
+      70% { transform: scale(1.13); opacity: 0; }
+      100% { transform: scale(1.13); opacity: 0; }
+    }
+    .chrome-bezel {
+      width: 158px; height: 158px; border-radius: 50%; padding: 8px;
+      background: linear-gradient(145deg, #ffffff 0%, #9ec5dc 25%, #194b70 55%, #b8e4fa 85%, #ffffff 100%);
+      box-shadow: 0 12px 26px rgba(0,18,42,0.72), 0 0 24px rgba(0,240,255,0.45), inset 0 2px 4px rgba(255,255,255,0.9);
+      cursor: pointer; transition: transform 0.18s cubic-bezier(0.34,1.56,0.64,1), box-shadow 0.3s ease;
+    }
+    .chrome-bezel:hover { transform: scale(1.03); }
+    .chrome-bezel:active { transform: scale(0.96); }
+    .liquid-orb-core {
+      width: 100%; height: 100%; border-radius: 50%; position: relative;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background:
+        radial-gradient(circle at 50% 82%, rgba(92,230,20,0.65) 0%, transparent 52%),
+        radial-gradient(circle at 50% 30%, #38FFD6 0%, #00A8E8 48%, #023E73 100%);
+      box-shadow: inset 0 -10px 18px rgba(0,24,51,0.75), inset 0 4px 10px rgba(255,255,255,0.85);
+      overflow: hidden; transition: background 0.4s ease, box-shadow 0.4s ease;
+    }
+    .liquid-orb-core.is-connected {
+      background:
+        radial-gradient(circle at 50% 85%, #a8ff78 0%, transparent 55%),
+        radial-gradient(circle at 50% 30%, #72ff38 0%, #19b84a 52%, #045928 100%);
+      box-shadow: inset 0 -10px 18px rgba(2,48,20,0.8), inset 0 4px 12px rgba(255,255,255,0.9), 0 0 24px rgba(92,230,20,0.65);
+    }
+    .liquid-orb-core::before {
+      content: ""; position: absolute; top: 5px; left: 14%; right: 14%; height: 46%; border-radius: 50%;
+      background: linear-gradient(180deg, rgba(255,255,255,0.85) 0%, rgba(255,255,255,0.05) 100%);
+      pointer-events: none;
+    }
+
+    .dock-cell { position: relative; border-radius: 18px; transition: all 0.25s ease; }
+    .dock-cell.active {
+      background: radial-gradient(circle at 50% 78%, rgba(77,255,136,0.55) 0%, rgba(0,240,255,0.18) 52%, transparent 78%);
+      box-shadow: inset 0 1px 2px rgba(255,255,255,0.85), 0 0 14px rgba(77,255,136,0.45);
+      border: 1px solid rgba(130,255,185,0.75);
+    }
+
+    .sprite-card {
+      position: relative; border-radius: 22px; padding: 16px 12px 14px;
+      display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+      transition: transform 0.22s cubic-bezier(0.34,1.56,0.64,1), box-shadow 0.22s ease, border-color 0.22s ease;
+      cursor: pointer;
+    }
+    .sprite-card:hover {
+      transform: translateY(-5px) scale(1.03); border-color: #00F0FF;
+      box-shadow: inset 0 2px 4px rgba(255,255,255,0.85), 0 14px 28px rgba(0,18,42,0.65), 0 0 20px rgba(0,240,255,0.45);
+    }
+
+    .aero-switch {
+      width: 48px; height: 26px; border-radius: 999px; background: rgba(1,28,56,0.65);
+      border: 1.5px solid rgba(255,255,255,0.5); box-shadow: inset 0 2px 5px rgba(0,0,0,0.65);
+      position: relative; cursor: pointer; transition: background 0.25s ease, border-color 0.25s ease;
+    }
+    .aero-switch.on {
+      background: linear-gradient(180deg, #5CE614 0%, #089E45 100%); border-color: #b7ff9e;
+      box-shadow: inset 0 1px 2px rgba(255,255,255,0.8), 0 0 12px rgba(92,230,20,0.6);
+    }
+    .aero-switch-thumb {
+      width: 20px; height: 20px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #ffffff 0%, #d4effc 70%, #89c4e1 100%);
+      box-shadow: 0 2px 4px rgba(0,0,0,0.5), inset 0 1px 2px #fff;
+      position: absolute; top: 1.5px; left: 2px; transition: transform 0.25s cubic-bezier(0.34,1.56,0.64,1);
+    }
+    .aero-switch.on .aero-switch-thumb { transform: translateX(21px); }
+
+    .sunken-glass {
+      background: rgba(1,20,42,0.62); border: 1.5px solid rgba(0,240,255,0.35);
+      box-shadow: inset 0 3px 8px rgba(0,10,24,0.85), 0 1px 0 rgba(255,255,255,0.35);
+    }
+    .aero-checkbox {
+      appearance: none; -webkit-appearance: none; width: 20px; height: 20px; border-radius: 6px;
+      background: rgba(1,24,48,0.7); border: 1.5px solid rgba(255,255,255,0.55);
+      box-shadow: inset 0 2px 4px rgba(0,0,0,0.6); cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; position: relative; transition: all 0.2s ease;
+    }
+    .aero-checkbox:checked {
+      background: linear-gradient(180deg, #5CE614 0%, #089E45 100%); border-color: #c5ffad;
+      box-shadow: 0 0 10px rgba(92,230,20,0.7), inset 0 1px 2px rgba(255,255,255,0.85);
+    }
+    .aero-checkbox:checked::after { content: "✓"; color: #fff; font-weight: 800; font-size: 13px; text-shadow: 0 1px 2px rgba(0,40,10,0.8); }
+
+    .hotspot-box {
+      position: absolute; border: 1.5px dashed rgba(0,240,255,0.75); background: rgba(0,212,255,0.08);
+      border-radius: 12px; cursor: pointer; transition: all 0.2s ease;
+    }
+    .hotspot-box:hover { border: 2px solid #5CE614; background: rgba(92,230,20,0.22); box-shadow: 0 0 18px rgba(92,230,20,0.7); z-index: 20; }
+
+    .modal-backdrop { position: absolute; inset: 0; z-index: 40; background: rgba(1,20,41,0.78); backdrop-filter: blur(12px); padding: 14px; display: flex; align-items: center; justify-content: center; }
+    .modal-card { width: 100%; border-radius: 26px; padding: 16px; border: 2px solid rgba(0,240,255,0.8); box-shadow: 0 20px 50px rgba(0,12,28,0.7); }
+    .field-label { display: block; font-size: 11px; font-weight: 700; color: #CFF8FF; margin-bottom: 4px; }
+    .field-input { width: 100%; border-radius: 12px; padding: 8px 10px; font-size: 12px; font-family: var(--font-mono); color: #fff; outline: none; }
+    .field-input:focus { border-color: #00F0FF; }
+    .btn-aero { border-radius: 16px; padding: 10px; font-weight: 800; font-size: 12px; letter-spacing: 0.05em; color: #fff; border: 1px solid rgba(255,255,255,0.8); background: linear-gradient(180deg, #00F0FF 0%, #0077B6 100%); box-shadow: 0 4px 12px rgba(0,240,255,0.35); }
+    .btn-aero:disabled { opacity: 0.45; }
+    .btn-green { background: linear-gradient(180deg, #5CE614 0%, #089E45 100%); box-shadow: 0 4px 12px rgba(92,230,20,0.45); }
+    .btn-small { border-radius: 999px; padding: 4px 10px; font-size: 10px; font-weight: 800; color: #fff; border: 1px solid rgba(255,255,255,0.7); }
+  </style>
+</head>
+<body class="selection:bg-cyan-400 selection:text-slate-950 spritesheet-loaded">
+
+  <div class="ocean-caustics"></div>
+  <div class="light-rays"></div>
+  <div class="bg-bubbles" id="bgBubbles"></div>
+
+  <!-- ENCABEZADO -->
+  <header class="sticky top-0 z-40 px-3 pt-3 pb-2">
+    <div class="max-w-6xl mx-auto aero-glass rounded-2xl px-4 py-2.5 flex flex-col md:flex-row items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div data-aero-icon="globo-marca" data-size="38" class="w-10 h-10 rounded-full flex items-center justify-center shrink-0"></div>
+        <div>
+          <h1 class="brand-font font-extrabold text-sm sm:text-base tracking-wide leading-tight text-white drop-shadow-[0_2px_4px_rgba(0,20,45,0.85)]">
+            AERO TUNNEL PRO <span id="spriteStatusBadge" class="text-lime-300 font-bold text-[10px] ml-1 px-2 py-0.5 rounded-full bg-emerald-950/70 border border-lime-400/50">PNGs Sin Fondo Activos</span>
+          </h1>
+          <p class="text-[11px] text-cyan-100/85 leading-tight">Sistema de Diseño Frutiger Aero &amp; Iconos PNG Transparentes (`512×512`)</p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center justify-center gap-2 w-full md:w-auto">
+        <div class="flex items-center bg-[#011C38]/65 p-1 rounded-full border border-white/35 shadow-inner">
+          <button id="btnViewApp" onclick="switchMainView('app')" class="px-3.5 py-1.5 rounded-full text-xs font-bold brand-font tracking-wide transition-all duration-200 glossy-overlay bg-gradient-to-b from-[#00F0FF] to-[#0077B6] text-white shadow-[0_2px_10px_rgba(0,240,255,0.55)] border border-white/70">
+            📱 App Móvil (390×844)
+          </button>
+          <button id="btnViewSheet" onclick="switchMainView('sheet')" class="px-3.5 py-1.5 rounded-full text-xs font-bold brand-font tracking-wide transition-all duration-200 text-cyan-100/85 hover:text-white">
+            💎 Hoja de Iconos UI (Sin Fondo)
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="relative z-10 px-3 pb-12 pt-3 max-w-7xl mx-auto">
+
+    <!-- VISTA A: APP MÓVIL -->
+    <section id="viewApp" class="flex flex-col lg:flex-row items-center lg:items-start justify-center gap-8">
+      <div class="phone-chassis mx-auto lg:mx-0 shrink-0">
+        <div class="phone-screen" id="phoneScreen">
+
+          <div class="absolute top-1.5 left-1/2 -translate-x-1/2 w-24 h-3.5 bg-[#011224]/80 rounded-full z-30 border border-white/15 flex items-center justify-end pr-2.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400/60"></span>
+          </div>
+
+          <!-- Cabecera fija -->
+          <div class="relative z-20 h-[72px] pt-3 px-3.5 flex items-center justify-between aero-glass rounded-b-[26px] border-t-0 shadow-[0_8px_20px_rgba(0,16,36,0.65)] shrink-0">
+            <button onclick="toggleArgDrawer()" title="Menú Importar / Exportar .arg" class="w-[46px] h-[46px] rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0 overflow-hidden">
+              <div data-aero-icon="menu" data-size="44"></div>
+            </button>
+            <div class="flex items-center gap-1.5 select-none">
+              <span class="brand-font font-black text-[18px] tracking-wider text-white drop-shadow-[0_2px_4px_rgba(1,24,54,0.95)]">AERO</span>
+              <div class="w-12 h-12 relative flex items-center justify-center">
+                <div data-aero-icon="globo-marca" data-size="46"></div>
+              </div>
+              <div class="flex flex-col leading-none">
+                <span class="brand-font font-extrabold text-[13px] tracking-wide text-white drop-shadow-[0_2px_4px_rgba(1,24,54,0.95)]">TUNNEL</span>
+                <span class="brand-font font-extrabold text-[12px] tracking-widest text-cyan-200 drop-shadow-[0_2px_4px_rgba(1,24,54,0.95)]">PRO</span>
+              </div>
+            </div>
+            <button onclick="openAccesos()" title="Accesos Rápidos y Perfiles" class="w-[46px] h-[46px] rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0 overflow-hidden">
+              <div data-aero-icon="accesos" data-size="44"></div>
+            </button>
+          </div>
+
+          <!-- Cajón .arg -->
+          <div id="argDrawer" class="hidden absolute top-[74px] left-3 right-3 z-30 aero-glass rounded-2xl p-3.5 shadow-2xl border border-cyan-300/70">
+            <div class="flex items-center justify-between mb-2.5">
+              <span class="brand-font font-bold text-xs tracking-wider uppercase text-cyan-200 flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full bg-cyan-300 animate-ping"></span> Gestión de Archivos .ARG
+              </span>
+              <button onclick="toggleArgDrawer()" class="text-white/80 hover:text-white text-xs px-2 py-0.5 rounded-full bg-white/10">✕</button>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <button onclick="importarPerfilArg()" class="aero-glass glossy-overlay rounded-xl py-2.5 px-3 text-xs font-bold brand-font flex items-center justify-center gap-1.5 hover:border-cyan-300 active:scale-95 transition">
+                <span>📥</span> Importar .arg
+              </button>
+              <button onclick="exportarPerfilArg()" class="glossy-overlay rounded-xl py-2.5 px-3 text-xs font-bold brand-font flex items-center justify-center gap-1.5 bg-gradient-to-b from-[#5CE614] to-[#089E45] border border-white/75 shadow-md active:scale-95 transition">
+                <span>📤</span> Exportar .arg
+              </button>
+            </div>
+          </div>
+
+          <!-- Contenido de pestañas -->
+          <div class="relative z-10 flex-1 overflow-y-auto screen-scroll px-3.5 pt-3 pb-24">
+
+            <!-- PESTAÑA: INICIO -->
+            <div id="tabInicio" class="space-y-3">
+              <div class="flex justify-center">
+                <div id="statusPill" class="glossy-overlay px-7 py-1.5 rounded-full border-[1.5px] border-white/75 shadow-[0_6px_16px_rgba(0,24,51,0.55)] transition-all duration-300 bg-gradient-to-b from-[#00D4FF]/65 to-[#023E73]/85">
+                  <span id="statusPillText" class="brand-font font-extrabold text-[15px] tracking-[0.14em] text-[#7CFFF2] drop-shadow-[0_1px_3px_rgba(0,20,45,0.95)]">DESCONECTADO</span>
+                </div>
+              </div>
+
+              <div class="flex flex-col items-center justify-center py-0.5">
+                <div class="connect-orb-wrapper">
+                  <div class="orb-pulse-ring" id="orbPulse1"></div>
+                  <div class="orb-pulse-ring" id="orbPulse2" style="animation-delay: 1.4s;"></div>
+                  <button id="btnConnectOrb" onclick="toggleConnection()" class="focus:outline-none relative overflow-hidden rounded-full transition-transform active:scale-95" aria-label="Conectar o desconectar VPN">
+                    <div data-aero-icon="orbe-conectar" data-size="168"></div>
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2.5">
+                <div onclick="cycleServer()" class="aero-glass rounded-[20px] p-2.5 cursor-pointer hover:border-cyan-300 transition active:scale-[0.98]" title="Toca para cambiar de servidor">
+                  <div class="flex items-center justify-between mb-1.5">
+                    <span class="brand-font font-extrabold text-[11px] tracking-wider text-white drop-shadow">SERVIDOR</span>
+                    <span class="text-[10px] text-cyan-200 font-bold">▼</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 bg-[#011C38]/45 rounded-xl p-1.5 border border-white/25">
+                    <div data-aero-icon="globo-marca" data-size="32"></div>
+                    <div class="flex flex-col items-end">
+                      <div id="serverFlagBox" class="w-9 h-6 rounded overflow-hidden border border-white/70 shadow-sm flex flex-col">
+                        <div class="h-1/3 bg-[#FDB913]"></div><div class="h-1/3 bg-[#006A44]"></div><div class="h-1/3 bg-[#C1272D]"></div>
+                      </div>
+                      <span id="serverName" class="text-[9px] font-bold text-cyan-100 mt-0.5">LT-01 VIP</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="aero-glass rounded-[20px] p-2.5">
+                  <div class="flex items-center justify-between mb-1.5">
+                    <span class="brand-font font-extrabold text-[10.5px] tracking-wide text-white drop-shadow">MÉTODO DE TÚNEL</span>
+                  </div>
+                  <div class="text-[10px] font-bold text-cyan-100 tracking-wider text-center mb-1.5">SSH / SSL / HTTP</div>
+                  <div class="grid grid-cols-3 gap-1.5" id="tunnelMethodGroup">
+                    <button onclick="selectTunnelMethod('SSH')" data-method="SSH" class="tunnel-pill h-6 rounded-full transition"></button>
+                    <button onclick="selectTunnelMethod('SSL')" data-method="SSL" class="tunnel-pill h-6 rounded-full transition"></button>
+                    <button onclick="selectTunnelMethod('HTTP')" data-method="HTTP" class="tunnel-pill h-6 rounded-full transition"></button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="aero-glass rounded-[20px] p-2.5 relative">
+                <span class="water-droplet w-2.5 h-3 -top-1 right-6"></span>
+                <div class="flex items-center justify-between mb-1">
+                  <span class="brand-font font-extrabold text-[11px] tracking-wider text-white">PAYLOAD</span>
+                  <button onclick="openModal('modalPayload')" class="text-[10px] font-bold text-cyan-200 hover:text-white underline decoration-cyan-400">Editar / Generar</button>
+                </div>
+                <div class="sunken-glass rounded-xl p-2 mono-font text-[10.5px] leading-[1.35] text-cyan-100/95 overflow-hidden">
+                  <pre id="homePayloadPreview" class="whitespace-pre-wrap break-all font-mono">CONNECT [host_port] HTTP/1.1[crlf]Host: aero.tunnel.pro[crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf][crlf]</pre>
+                </div>
+              </div>
+
+              <!-- Telemetría (una sola fila) -->
+              <div class="grid grid-cols-3 gap-2 pt-0.5">
+                <div class="aero-glass rounded-[22px] p-2 flex flex-col items-center justify-between relative">
+                  <span class="water-droplet w-2 h-2 top-1.5 right-2"></span>
+                  <span class="brand-font font-extrabold text-[10px] tracking-wider text-white">VELOCIDAD</span>
+                  <div class="my-0.5 flex items-center justify-center"><div data-aero-icon="velocidad" data-size="48"></div></div>
+                  <div class="flex items-center gap-1">
+                    <span id="speedValue" class="brand-font font-extrabold text-[13px] text-white">0.3</span>
+                    <span class="text-[9px] text-cyan-200 font-bold">M/s</span>
+                  </div>
+                </div>
+                <div class="aero-glass rounded-[22px] p-2 flex flex-col items-center justify-between relative">
+                  <span class="brand-font font-extrabold text-[10px] tracking-wider text-white">PING</span>
+                  <div class="my-0.5 flex items-center justify-center"><div data-aero-icon="ping" data-size="48"></div></div>
+                  <div class="flex items-center gap-1">
+                    <span id="pingValue" class="brand-font font-black text-[13px] text-lime-300 drop-shadow">215</span>
+                    <span class="text-[9px] text-cyan-100 font-bold">ms</span>
+                  </div>
+                </div>
+                <div class="aero-glass rounded-[22px] p-2 flex flex-col items-center justify-between relative">
+                  <span class="water-droplet w-2 h-2 bottom-2 left-1.5"></span>
+                  <span class="brand-font font-extrabold text-[10px] tracking-wider text-white">DATOS</span>
+                  <div class="my-0.5 flex items-center justify-center"><div data-aero-icon="datos" data-size="48"></div></div>
+                  <div class="flex items-center gap-1">
+                    <span id="dataValue" class="brand-font font-extrabold text-[13px] text-white">4.35</span>
+                    <span class="text-[9px] text-lime-300 font-bold">MB</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- PESTAÑA: LOGS -->
+            <div id="tabLogs" class="hidden h-full flex flex-col justify-between space-y-3">
+              <div class="text-center">
+                <h2 class="brand-font font-extrabold text-sm tracking-widest uppercase text-cyan-100 drop-shadow">Terminal de conexión en vivo</h2>
+              </div>
+              <div class="flex-1 aero-glass rounded-[24px] p-3 flex flex-col relative overflow-hidden">
+                <div id="terminalOutput" class="flex-1 sunken-glass rounded-2xl p-3 mono-font text-[11px] leading-relaxed overflow-y-auto screen-scroll space-y-1.5" style="min-height: 420px;">
+                  <div><span class="text-[#5CE614] font-semibold">[08:00:12]</span> <span class="text-white">Iniciando núcleo Aero Tunnel Pro v4.2...</span></div>
+                  <div><span class="text-[#5CE614] font-semibold">[08:00:13]</span> <span class="text-white">Cargando perfil SSL/SSH optimizado...</span></div>
+                  <div><span class="text-[#5CE614] font-semibold">[08:00:14]</span> <span class="text-[#00F0FF] font-semibold">HTTP/1.1 101 Switching Protocols</span></div>
+                  <div><span class="text-[#5CE614] font-semibold">[08:00:15]</span> <span class="text-cyan-200">Listo para establecer túnel cifrado.</span></div>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3 pt-1">
+                <button onclick="clearLogs()" class="aero-glass glossy-overlay rounded-2xl py-3 px-4 flex items-center justify-center gap-2 font-extrabold brand-font text-xs tracking-wider text-white hover:border-cyan-300 active:scale-95 transition">
+                  LIMPIAR
+                </button>
+                <button onclick="copyLogs()" class="glossy-overlay rounded-2xl py-3 px-4 flex items-center justify-center gap-2 font-extrabold brand-font text-xs tracking-wider text-white bg-gradient-to-b from-[#38FFD6]/80 to-[#0077B6]/90 border-[1.5px] border-white/75 shadow-lg active:scale-95 transition">
+                  COPIAR
+                </button>
+              </div>
+            </div>
+
+            <!-- PESTAÑA: HERRAMIENTAS -->
+            <div id="tabHerramientas" class="hidden space-y-2.5">
+              <div class="text-center mb-1">
+                <h2 class="brand-font font-extrabold text-sm tracking-widest uppercase text-cyan-100 drop-shadow">Suite de herramientas de red</h2>
+              </div>
+              <div class="grid grid-cols-2 gap-2.5">
+                <button onclick="openModal('modalPayload')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="generador-payload" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Generador Payload</span>
+                  <span class="text-[10px] text-cyan-200/80 mt-0.5">Inyección HTTP/WS</span>
+                </button>
+                <button onclick="openToolModal('Cazador de IP')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="cazador-ip" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Cazador de IP</span>
+                  <span class="text-[10px] text-lime-300/90 mt-0.5">Radar subred activo</span>
+                </button>
+                <button onclick="openToolModal('Escáner SNI')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="escaner-sni" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Escáner SNI</span>
+                  <span class="text-[10px] text-cyan-200/80 mt-0.5">Host a IP / TLS 1.3</span>
+                </button>
+                <button onclick="openToolModal('Cambiador DNS')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="cambiador-dns" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Cambiador DNS</span>
+                  <span class="text-[10px] text-cyan-200/80 mt-0.5">1.1.1.1 / DNS over HTTPS</span>
+                </button>
+                <button onclick="openToolModal('Zona Wi-Fi')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="zona-wifi" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Zona Wi-Fi</span>
+                  <span class="text-[10px] text-cyan-200/80 mt-0.5">Compartir túnel proxy</span>
+                </button>
+                <button onclick="openToolModal('Test de Velocidad')" class="aero-glass rounded-[22px] p-2.5 flex flex-col items-center text-center hover:border-cyan-300 active:scale-95 transition group">
+                  <div class="w-16 h-16 mb-1 flex items-center justify-center group-hover:scale-105 transition"><div data-aero-icon="test-velocidad" data-size="62"></div></div>
+                  <span class="brand-font font-extrabold text-xs leading-tight text-white">Test de Velocidad</span>
+                  <span class="text-[10px] text-lime-300/90 mt-0.5">Diagnóstico analógico</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- PESTAÑA: AJUSTES -->
+            <div id="tabAjustes" class="hidden space-y-3">
+              <div class="text-center">
+                <h2 class="brand-font font-extrabold text-sm tracking-widest uppercase text-cyan-100 drop-shadow">Ecosistemas y ajustes aero</h2>
+              </div>
+              <div class="aero-glass rounded-[20px] p-3 space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <div><div class="text-xs font-bold text-white">Reconexión automática</div><div class="text-[10px] text-cyan-100/75">Mantener túnel activo ante cortes</div></div>
+                  <button onclick="toggleAeroSwitch(this)" class="aero-switch on"><span class="aero-switch-thumb"></span></button>
+                </div>
+                <div class="h-[1px] bg-white/15"></div>
+                <div class="flex items-center justify-between">
+                  <div><div class="text-xs font-bold text-white">Bloqueo DNS leak</div><div class="text-[10px] text-cyan-100/75">Forzar resolución cifrada AeroDNS</div></div>
+                  <button onclick="toggleAeroSwitch(this)" class="aero-switch on"><span class="aero-switch-thumb"></span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- DOCK INFERIOR -->
+          <nav class="absolute bottom-[16px] left-3.5 right-3.5 h-[76px] z-20 aero-glass rounded-[24px] p-1.5 grid grid-cols-4 gap-1 shadow-[0_10px_25px_rgba(0,12,28,0.75)]">
+            <button onclick="switchAppTab('Inicio')" data-tab="Inicio" class="dock-cell active flex flex-col items-center justify-center gap-0.5 text-white focus:outline-none">
+              <div data-aero-icon="inicio" data-size="38"></div>
+              <span class="brand-font font-extrabold text-[10px] tracking-wide leading-none">Inicio</span>
+            </button>
+            <button onclick="switchAppTab('Logs')" data-tab="Logs" class="dock-cell flex flex-col items-center justify-center gap-0.5 text-cyan-100/85 hover:text-white focus:outline-none">
+              <div data-aero-icon="logs" data-size="38"></div>
+              <span class="brand-font font-extrabold text-[10px] tracking-wide leading-none">Logs</span>
+            </button>
+            <button onclick="switchAppTab('Herramientas')" data-tab="Herramientas" class="dock-cell flex flex-col items-center justify-center gap-0.5 text-cyan-100/85 hover:text-white focus:outline-none">
+              <div data-aero-icon="herramientas" data-size="38"></div>
+              <span class="brand-font font-extrabold text-[10px] tracking-wide leading-none">Herramientas</span>
+            </button>
+            <button onclick="switchAppTab('Ajustes')" data-tab="Ajustes" class="dock-cell flex flex-col items-center justify-center gap-0.5 text-cyan-100/85 hover:text-white focus:outline-none">
+              <div data-aero-icon="ajustes" data-size="38"></div>
+              <span class="brand-font font-extrabold text-[10px] tracking-wide leading-none">Ajustes</span>
+            </button>
+          </nav>
+
+        </div>
+      </div>
+
+      <!-- Panel lateral de especificaciones -->
+      <aside class="w-full max-w-md aero-glass rounded-[28px] p-5 space-y-4">
+        <div class="flex items-center justify-between border-b border-white/20 pb-3">
+          <div>
+            <span class="text-[11px] font-bold uppercase tracking-widest text-cyan-300">Especificación Figma &amp; Android</span>
+            <h2 class="brand-font font-extrabold text-lg text-white">Iconos PNG Transparentes Activos</h2>
+          </div>
+          <span class="px-3 py-1 rounded-full text-xs font-bold bg-cyan-400/20 border border-cyan-300/60 text-cyan-100">512 × 512 px</span>
+        </div>
+        <p class="text-xs text-cyan-100/90 leading-relaxed">
+          Todos los iconos de esta hoja ya están extraídos sin fondo en <code>icons/*.png</code> y sincronizados en Android Studio (<code>app/src/main/res/drawable/</code>).
+        </p>
+        <button onclick="switchMainView('sheet')" class="w-full glossy-overlay py-3 rounded-2xl brand-font font-extrabold text-xs tracking-wider uppercase text-white bg-gradient-to-b from-[#00F0FF] to-[#0077B6] border border-white/80 shadow-lg hover:brightness-110 transition">
+          Ver hoja completa de iconos UI sin fondo →
+        </button>
+      </aside>
+    </section>
+
+    <!-- VISTA B: HOJA DE ICONOS -->
+    <section id="viewSheet" class="hidden space-y-6">
+      <div class="text-center space-y-2 pt-2">
+        <h2 class="brand-font font-black text-2xl sm:text-4xl tracking-wider uppercase text-transparent bg-clip-text bg-gradient-to-b from-white via-cyan-100 to-cyan-300 drop-shadow-[0_4px_12px_rgba(0,240,255,0.45)]">
+          AERO TUNNEL — Recursos y iconos UI (PNG Sin Fondo)
+        </h2>
+        <p class="text-xs sm:text-sm text-cyan-100/90 max-w-2xl mx-auto">
+          Haz clic en cualquier tarjeta para descargar el icono recortado en PNG transparente (`512×512`).
+        </p>
+      </div>
+
+      <div class="aero-glass rounded-[28px] p-5 space-y-4">
+        <div class="flex items-center justify-between border-b border-white/20 pb-2">
+          <span class="brand-font font-extrabold text-xs sm:text-sm tracking-widest uppercase text-cyan-200">1. Barra de navegación (dock inferior)</span>
+          <span class="text-[11px] text-cyan-100/75">4 iconos PNG</span>
+        </div>
+        <div id="spritesRow1" class="grid grid-cols-2 sm:grid-cols-4 gap-4"></div>
+      </div>
+
+      <div class="aero-glass rounded-[28px] p-5 space-y-4">
+        <div class="flex items-center justify-between border-b border-white/20 pb-2">
+          <span class="brand-font font-extrabold text-xs sm:text-sm tracking-widest uppercase text-cyan-200">2. Interfaz y estados</span>
+          <span class="text-[11px] text-cyan-100/75">6 recursos PNG</span>
+        </div>
+        <div id="spritesRow2" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5"></div>
+      </div>
+
+      <div class="aero-glass rounded-[28px] p-5 space-y-4">
+        <div class="flex items-center justify-between border-b border-white/20 pb-2">
+          <span class="brand-font font-extrabold text-xs sm:text-sm tracking-widest uppercase text-cyan-200">3. Herramientas de red (toolbox suite)</span>
+          <span class="text-[11px] text-cyan-100/75">6 badges 3D PNG</span>
+        </div>
+        <div id="spritesRow3" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="aeroToast" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 pointer-events-none opacity-0 translate-y-4 transition-all duration-300">
+    <div class="aero-glass glossy-overlay rounded-full px-5 py-2.5 flex items-center gap-2.5 shadow-[0_10px_30px_rgba(0,18,40,0.85)] border border-cyan-300">
+      <span class="w-2.5 h-2.5 rounded-full bg-lime-400 shadow-[0_0_8px_#5CE614]"></span>
+      <span id="aeroToastText" class="text-xs sm:text-sm font-bold text-white tracking-wide"></span>
+    </div>
+  </div>
+
+  <script>
+    const iconDefinitions = {
+      'inicio': { id: 'inicio', label: 'INICIO', row: 1 },
+      'logs': { id: 'logs', label: 'LOGS', row: 1 },
+      'herramientas': { id: 'herramientas', label: 'HERRAMIENTAS', row: 1 },
+      'ajustes': { id: 'ajustes', label: 'AJUSTES', row: 1 },
+      'globo-marca': { id: 'globo-marca', label: 'GLOBO MARCA', row: 2 },
+      'menu': { id: 'menu', label: 'MENÚ', row: 2 },
+      'accesos': { id: 'accesos', label: 'ACCESOS', row: 2 },
+      'orbe-conectar': { id: 'orbe-conectar', label: 'ORBE CONECTAR', row: 2, featured: true },
+      'velocidad': { id: 'velocidad', label: 'VELOCIDAD', row: 2 },
+      'ping': { id: 'ping', label: 'PING / DATOS', row: 2 },
+      'datos': { id: 'datos', label: 'DATOS', row: 0 },
+      'generador-payload': { id: 'generador-payload', label: 'GENERADOR PAYLOAD', row: 3 },
+      'cazador-ip': { id: 'cazador-ip', label: 'CAZADOR DE IP', row: 3 },
+      'escaner-sni': { id: 'escaner-sni', label: 'ESCÁNER SNI', row: 3 },
+      'cambiador-dns': { id: 'cambiador-dns', label: 'CAMBIADOR DNS', row: 3 },
+      'zona-wifi': { id: 'zona-wifi', label: 'ZONA WI-FI', row: 3 },
+      'test-velocidad': { id: 'test-velocidad', label: 'TEST DE VELOCIDAD', row: 3 }
+    };
+
+    function createAeroIconMarkup(iconKey, sizePx = 64) {
+      const def = iconDefinitions[iconKey];
+      if (!def) return '';
+      return `<img src="icons/${def.id}.png" alt="${def.label}" style="width:${sizePx}px; height:${sizePx}px; object-fit:contain;" />`;
+    }
+
+    function hydrateAllAeroIconSlots() {
+      document.querySelectorAll('[data-aero-icon]').forEach(slot => {
+        const key = slot.getAttribute('data-aero-icon');
+        const size = parseInt(slot.getAttribute('data-size') || '56', 10);
+        slot.innerHTML = createAeroIconMarkup(key, size);
+      });
+    }
+
+    function exportSingleIconAsset(iconKey) {
+      const def = iconDefinitions[iconKey];
+      if (!def) return;
+      const a = document.createElement('a');
+      a.href = `icons/${def.id}.png`;
+      a.download = `aero-icon-${def.id}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+
+    function renderSpritesheet() {
+      const allDefs = Object.values(iconDefinitions);
+      const rows = [
+        { targetId: 'spritesRow1', items: allDefs.filter(d => d.row === 1) },
+        { targetId: 'spritesRow2', items: allDefs.filter(d => d.row === 2) },
+        { targetId: 'spritesRow3', items: allDefs.filter(d => d.row === 3) }
+      ];
+      rows.forEach(row => {
+        const container = document.getElementById(row.targetId);
+        if (!container) return;
+        container.innerHTML = '';
+        row.items.forEach(item => {
+          const card = document.createElement('div');
+          card.className = `sprite-card aero-glass ${item.featured ? 'border-cyan-300 shadow-[0_0_24px_rgba(0,240,255,0.4)]' : ''}`;
+          card.onclick = () => exportSingleIconAsset(item.id);
+          const iconSize = item.featured ? 96 : 82;
+          card.innerHTML = `
+            <span class="water-droplet w-2 h-2 top-2.5 right-3"></span>
+            <div class="relative z-10 flex flex-col items-center">
+              <div class="drop-shadow-[0_6px_12px_rgba(0,18,40,0.65)] transition-transform duration-200 hover:scale-105">
+                ${createAeroIconMarkup(item.id, iconSize)}
+              </div>
+            </div>
+            <span class="brand-font font-extrabold text-[11px] tracking-wider text-center text-white mt-2 drop-shadow">${item.label}</span>`;
+          container.appendChild(card);
+        });
+      });
+    }
+
+    function switchMainView(view) {
+      document.getElementById('viewApp').classList.toggle('hidden', view !== 'app');
+      document.getElementById('viewSheet').classList.toggle('hidden', view !== 'sheet');
+    }
+
+    function switchAppTab(tabName) {
+      ['Inicio', 'Logs', 'Herramientas', 'Ajustes'].forEach(t => {
+        const el = document.getElementById(`tab${t}`);
+        if (el) el.classList.toggle('hidden', t !== tabName);
+      });
+      document.querySelectorAll('.dock-cell').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-tab') === tabName);
+      });
+    }
+
+    function toggleArgDrawer() {
+      document.getElementById('argDrawer').classList.toggle('hidden');
+    }
+
+    function toggleAeroSwitch(el) { el.classList.toggle('on'); }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      hydrateAllAeroIconSlots();
+      renderSpritesheet();
+    });
+  </script>
+</body>
+</html>
