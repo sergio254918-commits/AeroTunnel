@@ -359,6 +359,13 @@ class AeroVpnService : VpnService() {
             val effectiveSni = server.sni.ifBlank { sniHost.ifBlank { server.host } }
 
             if (!isLocalInspectorMode) {
+                if (proto in listOf("OPENVPN", "HYSTERIA1", "SLOWUDP")) {
+                    stopVpnTunnel(
+                        "✗ Protocolo $proto no disponible: el motor integrado (Xray-core + JSch) no soporta $proto nativamente.",
+                        isError = true
+                    )
+                    return@launch
+                }
                 if (serverHost.isBlank() && proto != "XRAY_JSON") {
                     stopVpnTunnel("✗ Sin servidor configurado. Agrega un nodo real antes de conectar.", isError = true)
                     return@launch
@@ -404,8 +411,15 @@ class AeroVpnService : VpnService() {
                         return@launch
                     }
                     if (proto == "SSH_SLOWDNS" || effectiveModeLabel == "SLOWDNS") {
-                        emitLog("[SlowDNS] NS=${server.nsDomain.ifBlank { effectiveSni }} • PubKey=${server.dnsPublicKey.take(12)} • Resolver=$effectiveDnsPrimary:53")
-                        emitLog("[SlowDNS] Aviso: sin binario dnstt-client embebido, se intenta conexión directa SSH al puerto $serverPort.")
+                        val dnsttBinary = File(applicationInfo.nativeLibraryDir, "libdnstt.so")
+                        if (!dnsttBinary.exists() || !dnsttBinary.canExecute()) {
+                            stopVpnTunnel(
+                                "✗ Falta el módulo nativo SlowDNS (libdnstt.so) en ${applicationInfo.nativeLibraryDir}. Agrega el binario dnstt-client compilado por ABI.",
+                                isError = true
+                            )
+                            return@launch
+                        }
+                        emitLog("[SlowDNS] NS=${server.nsDomain.ifBlank { effectiveSni }} • PubKey=${server.dnsPublicKey.take(12)} • Resolver=$effectiveDnsPrimary:53 [OK]")
                     }
                     emitLog("[$proto] Conectando SSH ${server.username}@$serverHost:$serverPort ($effectiveModeLabel)...")
                     val t0 = System.currentTimeMillis()

@@ -1054,10 +1054,10 @@ fun AeroServerSelectorDialog(
                         ) {
                             listOf(
                                 "VMESS", "VLESS", "TROJAN",
-                                "HYSTERIA2", "HYSTERIA1", "SLOWUDP",
+                                "HYSTERIA2",
                                 "SHADOWSOCKS", "WIREGUARD",
                                 "SSH_STUNNEL", "SSH_WS", "SSH_SLOWDNS", "SSH_UDP",
-                                "NOOBZVPN", "OPENVPN", "SSH", "XRAY_JSON", "DIRECT"
+                                "NOOBZVPN", "SSH", "XRAY_JSON", "DIRECT"
                             ).forEach { proto ->
                                 val selected = newProtocol == proto
                                 Box(
