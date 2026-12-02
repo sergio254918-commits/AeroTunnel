@@ -1,0 +1,101 @@
+# AeroTunnel Pro (`com.aerotunnel.app`)
+
+Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose** con arquitectura híbrida de túneles reales sobre **`Xray-core` (`libv2ray.aar`)**, **`JSch` (`SSH + Payloads HTTP/SSL`)** y un puente de inspección de paquetes en tiempo real (**TapBridge L3/L4/L7 + Firewall + PCAP**).
+
+---
+
+## 1. Especificaciones Técnicas Base
+
+- **Application ID:** `com.aerotunnel.app`
+- **SDK:** `minSdk = 26` (Android 8.0) · `targetSdk = 37` · `compileSdk = 37`
+- **UI:** Jetpack Compose + Material 3 (estética *Aero Glass*)
+- **Motores de Túnel Embebidos:**
+  - **`libv2ray.aar` (`Xray-core` / `libgojni.so`):** Compilado para `arm64-v8a`, `armeabi-v7a`, `x86` y `x86_64`.
+  - **`com.github.mwiede:jsch:2.28.8`:** Cliente SSH2 nativo en JVM con servidor local **SOCKS5 RFC 1928** (`127.0.0.1`).
+- **Persistencia y Nube:** `SharedPreferences` (`AeroPrefs`), Firebase Analytics y Cloud Firestore (`firebase-bom:33.9.0`, opcional y con tolerancia a dispositivos sin GMS como Waydroid).
+
+---
+
+## 2. Arquitectura del Túnel y Flujo de Datos
+
+```text
+[Apps Android]
+      │
+      ▼  (0.0.0.0/0 + ::/0 via VpnService.Builder.establish())
+[tun0 (ParcelFileDescriptor)]
+      │
+      ├──► (Si Inspector / Firewall / PCAP activo)
+      │       └─► AeroPacketTapBridge (AF_UNIX socketpair SOCK_DGRAM)
+      │             ├─► AeroPacketParser (IPv4/IPv6, TCP/UDP, DNS, TLS SNI, HTTP)
+      │             ├─► AeroFirewallEngine (reglas por UID/app, dominio e IP + NXDOMAIN)
+      │             └─► AeroPcapWriter / AeroPcapOverIpServer (.pcap / Wireshark TCP)
+      │
+      ▼
+[Xray-core (tun-in, socks-in :10808, http-in :10809)]
+      │
+      ├──► Protocolos nativos Xray: VMess, VLESS (TLS/Reality), Trojan,
+      │    Shadowsocks, WireGuard, Hysteria2, XRAY_JSON
+      │
+      ├──► Túneles SSH (via localUpstreamSocksPort):
+      │    SshTunnelManager (JSch + protect(sock) + RFC 1928 SOCKS5)
+      │    └─ Modos: SSH_DIRECT, SSH_PAYLOAD, SSH_PROXY_PAYLOAD, SSH_SSL, SSH_SSL_PAYLOAD
+      │
+      └──► Túneles HTTP / SSL Payload (via localUpstreamHttpPort):
+           Proxy HTTP local en AeroVpnService (CONNECT / TLS Split / Payload chunks)
+```
+
+---
+
+## 3. Estructura del Código Fuente
+
+| Módulo / Archivo | Responsabilidad Técnica |
+| :--- | :--- |
+| `app/src/main/java/com/aerotunnel/app/vpn/AeroVpnService.kt` | Servicio principal `VpnService` (`FOREGROUND_SERVICE_TYPE_SPECIAL_USE`, `vpn_tunnel`). Gestiona `Builder.establish()`, exclusión obligatoria de `com.aerotunnel.app` en Split-Tunneling, ciclo de vida `START_NOT_STICKY`, control de generación de sesiones (`sessionGen`), sondas reales (`verifyRealTunnelDelay` vía `measureDelay`), métricas reales (`queryAllOutboundTrafficStats` / `TrafficStats`) y cierre limpio de sockets/FDs. |
+| `app/src/main/java/com/aerotunnel/app/vpn/SshTunnelManager.kt` | Gestor SSH con `JSch`. Implementa `SocketFactory` con `protectSocket`, TLS + SNI (`upgradeToTls`), inyección de payloads por chunks con `[delay_split]`, `PushbackInputStream` para preservar banners `SSH-2.0-` sin consumirlos, servidor local SOCKS5 RFC 1928 y cierre sincronizado de clientes activos. |
+| `app/src/main/java/com/aerotunnel/app/vpn/XrayConfigBuilder.kt` | Generador dinámico del JSON de `Xray-core`: configura `tun-in`, `socks-in`, `http-in`, `dns-out` (`tcp://...:53` para túneles SSH/HTTP o DoH), reglas de firewall (`blackhole`), bypass LAN por rangos CIDR explícitos (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) y outbounds por protocolo. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketTapBridge.kt` | Puente `socketpair` (`AF_UNIX`, `SOCK_DGRAM`) entre el descriptor `tun0` y `Xray-core` para inspección de tráfico sin modificar paquetes legítimos, con bloqueo DNS (`NXDOMAIN`), guardia atómica `closed` y `Os.shutdown(SHUT_RDWR)` previo al cierre. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroTrafficRepository.kt` | Repositorio en memoria de conexiones capturadas, caché `flowUidCache` por 5-tupla para minimizar llamadas IPC a `ConnectivityManager.getConnectionOwnerUid` y estadísticas por aplicación. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroFirewallEngine.kt` | Motor de evaluación de reglas por paquete, dominio e IP y lista de bloqueo. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketParser.kt` & `AeroPcapAndHarExporter.kt` | Parseo de cabeceras IP/TCP/UDP/DNS/TLS/HTTP, grabación `.pcap` en vivo y exportación `.har`. |
+| `app/src/main/java/com/aerotunnel/app/data/AeroServerRepository.kt`, `AeroServerParser.kt` & `AeroPrefs.kt` | Catálogo local y sincronización Firestore sin nodos demo (`defaultServers = emptyList()`), parser de enlaces (`vmess://`, `vless://`, `trojan://`, `ss://`, `ssh://`, WireGuard `.ini`, Xray JSON) y exportación/importación de perfiles `.arg`. |
+| `app/src/main/java/com/aerotunnel/app/network/NetworkTools.kt` | Expansión de placeholders de payloads (`[crlf]`, `[lfcr]`, `[split]`, `[delay_split]`, `[auth]`, etc.), escáner SNI, cazador de IPs, benchmark DNS, test de velocidad y proxy Wi-Fi local. |
+| `app/src/main/java/com/aerotunnel/app/MainActivity.kt` & `ui/` | Interfaz Compose, solicitud de permisos (`POST_NOTIFICATIONS` en API 33+ y `VpnService.prepare`), selector de modos/nodos, visor de logs en tiempo real e inspector de tráfico. |
+
+---
+
+## 4. Protocolos Soportados y Validación Real
+
+- **Soportados de forma nativa y verificada:**
+  - `VMESS`, `VLESS`, `TROJAN`, `SHADOWSOCKS`, `WIREGUARD`, `HYSTERIA2`, `XRAY_JSON`
+  - `SSH`, `SSH_STUNNEL`, `SSH_WS`, `SSH_UDP`, `NOOBZVPN`, `DIRECT`
+  - `LOCAL_INSPECTOR` (modo monitor local + firewall sin servidor remoto)
+- **Bloqueados explícitamente (sin fallbacks silenciosos):**
+  - `OPENVPN`, `HYSTERIA1`, `SLOWUDP`: rechazados con mensaje de error claro porque `libv2ray.aar` + `JSch` no los soportan nativamente.
+  - `SSH_SLOWDNS`: exige el binario nativo `libdnstt.so` en `nativeLibraryDir`; si no está presente, detiene el intento con error explícito.
+
+---
+
+## 5. Compilación y Depuración (Waydroid / ADB)
+
+### Compilar pruebas, Debug y Release APK
+```bash
+./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+```
+- **APK Release firmada:** `app/build/outputs/apk/release/app-release.apk` (copiada en raíz como `AeroTunnel-Pro-v1.0.apk`)
+- **APK Debug:** `app/build/outputs/apk/debug/app-debug.apk`
+
+### Depuración en vivo con Waydroid (puerto `5555`)
+```bash
+./debug_waydroid.sh
+```
+Instalar manualmente sobre Waydroid:
+```bash
+adb -s 192.168.240.112:5555 install -r AeroTunnel-Pro-v1.0.apk
+```
+
+---
+
+## 6. Seguridad y Control de Versiones
+
+- `android:allowBackup="false"` en `AndroidManifest.xml` para evitar respaldo automático de credenciales locales.
+- `.gitignore` excluye `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore`, `*.apk`, `build/`, `.gradle/` y `.idea/`, manteniendo versionado `app/libs/libv2ray.aar`.
