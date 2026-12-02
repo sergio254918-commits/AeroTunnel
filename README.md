@@ -106,3 +106,14 @@ adb -s 192.168.240.112:5555 install -r AeroTunnel-Pro-v1.0.apk
 
 - `android:allowBackup="false"` en `AndroidManifest.xml` para evitar respaldo automático de credenciales locales.
 - `.gitignore` excluye `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore`, `*.apk`, `build/`, `.gradle/` y `.idea/`, manteniendo versionado `app/libs/libv2ray.aar`.
+
+---
+
+## 7. Nota para Revisores y Agentes de Auditoría (Evaluación Honesta)
+
+Si estás revisando este repositorio como ingeniero colaborador o como **agente de auditoría con contexto limpio**, valoramos una evaluación **100% honesta y sin concesiones** del proyecto:
+
+1. **Viabilidad y futuro:** Con base en el código real actual, ¿le ves futuro técnico y de producto a AeroTunnel Pro o qué te haría dudar?
+2. **Fortalezas reales:** Qué partes de la arquitectura (túnel híbrido Xray + SSH, TapBridge, Firewall/PCAP, herramientas de red) están bien resueltas.
+3. **Brechas y deuda prioritaria:** Qué problemas reales (seguridad, arquitectura, rendimiento, UX o mantenimiento) atacarías primero y cómo propones resolverlos.
+
