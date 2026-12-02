@@ -133,7 +133,7 @@ class AeroVpnService : VpnService() {
                     grpcMode = intent.getStringExtra(EXTRA_GRPC_MODE) ?: "gun",
                     tls = intent.getBooleanExtra(EXTRA_TLS, true),
                     sni = intent.getStringExtra(EXTRA_SERVER_SNI) ?: "",
-                    allowInsecure = intent.getBooleanExtra(EXTRA_ALLOW_INSECURE, true),
+                    allowInsecure = intent.getBooleanExtra(EXTRA_ALLOW_INSECURE, false),
                     wgPrivateKey = intent.getStringExtra(EXTRA_WG_PRIVATE_KEY) ?: "",
                     wgPublicKey = intent.getStringExtra(EXTRA_WG_PUBLIC_KEY) ?: "",
                     wgAddress = intent.getStringExtra(EXTRA_WG_ADDRESS) ?: "10.66.66.2/32",
@@ -381,30 +381,30 @@ class AeroVpnService : VpnService() {
 
             if (!isLocalInspectorMode) {
                 if (proto in listOf("OPENVPN", "HYSTERIA1", "SLOWUDP")) {
-                    stopVpnTunnel(
+                    stopCurrentSession(
                         "✗ Protocolo $proto no disponible: el motor integrado (Xray-core + JSch) no soporta $proto nativamente.",
                         isError = true
                     )
                     return@launch
                 }
                 if (serverHost.isBlank() && proto != "XRAY_JSON") {
-                    stopVpnTunnel("✗ Sin servidor configurado. Agrega un nodo real antes de conectar.", isError = true)
+                    stopCurrentSession("✗ Sin servidor configurado. Agrega un nodo real antes de conectar.", isError = true)
                     return@launch
                 }
                 if (proto in listOf("VMESS", "VLESS") && server.uuid.isBlank()) {
-                    stopVpnTunnel("✗ Falta UUID en el nodo $proto (${server.name}).", isError = true)
+                    stopCurrentSession("✗ Falta UUID en el nodo $proto (${server.name}).", isError = true)
                     return@launch
                 }
                 if (proto in listOf("TROJAN", "SHADOWSOCKS", "HYSTERIA2") && server.password.isBlank()) {
-                    stopVpnTunnel("✗ Falta contraseña/clave en el nodo $proto (${server.name}).", isError = true)
+                    stopCurrentSession("✗ Falta contraseña/clave en el nodo $proto (${server.name}).", isError = true)
                     return@launch
                 }
                 if (proto == "WIREGUARD" && (server.wgPrivateKey.isBlank() || server.wgPublicKey.isBlank())) {
-                    stopVpnTunnel("✗ Faltan claves WireGuard (PrivateKey/PublicKey) en ${server.name}.", isError = true)
+                    stopCurrentSession("✗ Faltan claves WireGuard (PrivateKey/PublicKey) en ${server.name}.", isError = true)
                     return@launch
                 }
                 if (proto == "XRAY_JSON" && server.customXrayJson.isBlank()) {
-                    stopVpnTunnel("✗ Configuración Xray JSON vacía en ${server.name}.", isError = true)
+                    stopCurrentSession("✗ Configuración Xray JSON vacía en ${server.name}.", isError = true)
                     return@launch
                 }
 
@@ -415,7 +415,7 @@ class AeroVpnService : VpnService() {
                         emitLog("[Verificación] Probando conectividad TCP real a $serverHost:$serverPort...")
                         val tcpPing = measureTcpPing(serverHost, serverPort)
                         if (tcpPing == null) {
-                            stopVpnTunnel(
+                            stopCurrentSession(
                                 "✗ Servidor inalcanzable: $serverHost:$serverPort no respondió TCP. Verifica host, puerto o tu internet.",
                                 isError = true
                             )
@@ -428,13 +428,13 @@ class AeroVpnService : VpnService() {
                     }
                 } else if (isSshFamily) {
                     if (server.username.isBlank()) {
-                        stopVpnTunnel("✗ Falta usuario SSH en el nodo ${server.name}.", isError = true)
+                        stopCurrentSession("✗ Falta usuario SSH en el nodo ${server.name}.", isError = true)
                         return@launch
                     }
                     if (proto == "SSH_SLOWDNS" || effectiveModeLabel == "SLOWDNS") {
                         val dnsttBinary = File(applicationInfo.nativeLibraryDir, "libdnstt.so")
                         if (!dnsttBinary.exists() || !dnsttBinary.canExecute()) {
-                            stopVpnTunnel(
+                            stopCurrentSession(
                                 "✗ Falta el módulo nativo SlowDNS (libdnstt.so) en ${applicationInfo.nativeLibraryDir}. Agrega el binario dnstt-client compilado por ABI.",
                                 isError = true
                             )
@@ -464,7 +464,7 @@ class AeroVpnService : VpnService() {
                     )
                     initialPing = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     if (!sshOk) {
-                        stopVpnTunnel(
+                        stopCurrentSession(
                             "✗ Error SSH con $serverHost:$serverPort: verifica usuario, contraseña, host o proxy.",
                             isError = true
                         )
@@ -474,7 +474,7 @@ class AeroVpnService : VpnService() {
                         serviceScope.launch { emitLog(msg) }
                     }
                     if (sshSocksPort <= 0) {
-                        stopVpnTunnel("✗ Error iniciando proxy local SOCKS5 sobre SSH.", isError = true)
+                        stopCurrentSession("✗ Error iniciando proxy local SOCKS5 sobre SSH.", isError = true)
                         return@launch
                     }
                 } else {
@@ -515,7 +515,7 @@ class AeroVpnService : VpnService() {
                         emitLog("Respuesta nodo: ${serverBanner.take(72)}")
                     }
                     if (!handshakeOk) {
-                        stopVpnTunnel(
+                        stopCurrentSession(
                             "✗ Handshake $effectiveMethod fallido con $useProxyHost:$useProxyPort. El servidor rechazó o no respondió.",
                             isError = true
                         )
@@ -534,7 +534,7 @@ class AeroVpnService : VpnService() {
                         fragmentTls = enableTlsFragment || effectiveMethod == "SSL"
                     )
                     if (localHttpPort <= 0) {
-                        stopVpnTunnel("✗ No se pudo iniciar el puente proxy HTTP local.", isError = true)
+                        stopCurrentSession("✗ No se pudo iniciar el puente proxy HTTP local.", isError = true)
                         return@launch
                     }
                 }
@@ -693,7 +693,7 @@ class AeroVpnService : VpnService() {
                 emitLog("[Verificación Real] Probando salida real de internet a través del túnel $proto...")
                 val realDelay = verifyRealTunnelDelay()
                 if (realDelay == null) {
-                    stopVpnTunnel(
+                    stopCurrentSession(
                         "✗ El servidor $serverHost:$serverPort no respondió tráfico real por $proto. Verifica UUID/Password/SNI/Path o si tu cuenta expiró.",
                         isError = true
                     )
@@ -1619,6 +1619,7 @@ class AeroVpnService : VpnService() {
         sshTunnel.disconnect()
         AeroPcapWriter.stop()
         AeroPcapOverIpServer.stop()
+        NetworkTools.AeroWifiProxyServer.stop()
         runCatching { tunInterface?.close() }
         tunInterface = null
         activeLocalHttpProxyPort = -1

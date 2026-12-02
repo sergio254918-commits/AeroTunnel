@@ -355,6 +355,7 @@ object AeroTrafficRepository {
         totalBytesCounter.addAndGet(parsed.totalLength.toLong())
 
         if (dns != null && dns.isResponse && dns.queryDomain.isNotBlank()) {
+            if (ipToDomainCache.size > 2048) ipToDomainCache.clear()
             dns.resolvedIps.forEach { ip ->
                 ipToDomainCache[ip] = dns.queryDomain
             }
@@ -362,25 +363,25 @@ object AeroTrafficRepository {
 
         // La conexión almacenada usa clave outbound: app(dstIp:dstPort en inbound) -> remote(srcIp:srcPort en inbound)
         val key = "${parsed.protocol}:${parsed.dstIp}:${parsed.dstPort}->${parsed.srcIp}:${parsed.srcPort}"
-        val existing = connectionMap[key] ?: return
-
         val isTcpFinOrRst = parsed.protocol == AeroPacketParser.PROTO_TCP && (parsed.tcpFlags and 0x05) != 0
-        val newStatus = when {
-            existing.status == ConnectionStatus.BLOCKED -> ConnectionStatus.BLOCKED
-            isTcpFinOrRst -> ConnectionStatus.CLOSED
-            else -> existing.status
-        }
-        val extraHost = dns?.queryDomain?.takeIf { it.isNotBlank() } ?: existing.hostInfo
-        val extraDns = dns?.queryDomain?.takeIf { it.isNotBlank() } ?: existing.dnsQuery
 
-        connectionMap[key] = existing.copy(
-            hostInfo = extraHost,
-            dnsQuery = extraDns,
-            status = newStatus,
-            rcvdBytes = existing.rcvdBytes + parsed.totalLength.toLong(),
-            rcvdPkts = existing.rcvdPkts + 1,
-            lastSeenMs = timestampMs
-        )
+        val updated = connectionMap.computeIfPresent(key) { _, existing ->
+            val newStatus = when {
+                existing.status == ConnectionStatus.BLOCKED -> ConnectionStatus.BLOCKED
+                isTcpFinOrRst -> ConnectionStatus.CLOSED
+                else -> existing.status
+            }
+            val extraHost = dns?.queryDomain?.takeIf { it.isNotBlank() } ?: existing.hostInfo
+            val extraDns = dns?.queryDomain?.takeIf { it.isNotBlank() } ?: existing.dnsQuery
+            existing.copy(
+                hostInfo = extraHost,
+                dnsQuery = extraDns,
+                status = newStatus,
+                rcvdBytes = existing.rcvdBytes + parsed.totalLength.toLong(),
+                rcvdPkts = existing.rcvdPkts + 1,
+                lastSeenMs = timestampMs
+            )
+        } ?: return
 
         if (http != null && !http.isRequest) {
             val entryId = connLastHttpId[key]
@@ -403,14 +404,14 @@ object AeroTrafficRepository {
 
     fun refreshSnapshots() {
         val now = System.currentTimeMillis()
-        // Marcar como CLOSED conexiones sin tráfico > 90s si estaban ACTIVE
-        val connsList = connectionMap.values.map { conn ->
-            if (conn.status == ConnectionStatus.ACTIVE && (now - conn.lastSeenMs) > 90_000L) {
-                val closed = conn.copy(status = ConnectionStatus.CLOSED)
-                connectionMap[conn.id] = closed
-                closed
-            } else {
-                conn
+        // Marcar como CLOSED conexiones sin tráfico > 90s si estaban ACTIVE (atómico)
+        val connsList = connectionMap.keys.mapNotNull { key ->
+            connectionMap.computeIfPresent(key) { _, conn ->
+                if (conn.status == ConnectionStatus.ACTIVE && (now - conn.lastSeenMs) > 90_000L) {
+                    conn.copy(status = ConnectionStatus.CLOSED)
+                } else {
+                    conn
+                }
             }
         }.sortedByDescending { it.lastSeenMs }
 
@@ -449,6 +450,8 @@ object AeroTrafficRepository {
         connectionMap.clear()
         httpDeque.clear()
         connLastHttpId.clear()
+        ipToDomainCache.clear()
+        flowUidCache.clear()
         packetSeq.set(0L)
         totalBytesCounter.set(0L)
         _connections.value = emptyList()

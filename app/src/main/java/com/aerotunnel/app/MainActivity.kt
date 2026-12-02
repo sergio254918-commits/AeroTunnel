@@ -293,9 +293,15 @@ fun AeroTunnelApp() {
         if (!isPreview) {
             val loaded = AeroServerRepository.syncServersFromFirestore { msg -> addLog(msg) }
             if (loaded.isNotEmpty()) {
+                val previousId = servers.getOrNull(serverIndex)?.id
                 remoteServers = loaded
                 val combined = (loaded + customServers).distinctBy { it.id }
-                serverIndex = if (combined.isEmpty()) 0 else serverIndex.coerceIn(0, combined.lastIndex)
+                serverIndex = when {
+                    combined.isEmpty() -> 0
+                    previousId != null -> combined.indexOfFirst { it.id == previousId }
+                        .takeIf { it >= 0 } ?: serverIndex.coerceIn(0, combined.lastIndex)
+                    else -> serverIndex.coerceIn(0, combined.lastIndex)
+                }
             }
         }
     }
@@ -1298,10 +1304,7 @@ fun AeroTunnelApp() {
                 syncEcosystemForServer(newSrv)
                 persistProfile()
                 showServerSelector = false
-                addLog("[Nodos] Nodo ${newSrv.protocol} agregado: ${newSrv.name} (${newSrv.host}:${newSrv.port}) [OK]")
-                scope.launch {
-                    AeroServerRepository.pushCustomServerToFirestore(newSrv)
-                }
+                addLog("[Nodos] Nodo ${newSrv.protocol} agregado en almacenamiento local: ${newSrv.name} (${newSrv.host}:${newSrv.port}) [OK]")
                 reconnectIfActive("nuevo nodo ${newSrv.name}")
             },
             onImportMultipleServers = { importedBatch ->

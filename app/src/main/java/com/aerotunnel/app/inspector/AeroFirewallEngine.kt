@@ -25,7 +25,6 @@ object AeroFirewallEngine {
         "analytics.google.com",
         "ads.facebook.com",
         "an.facebook.com",
-        "graph.facebook.com",
         "pixel.facebook.com",
         "ads.tiktok.com",
         "analytics.tiktok.com",

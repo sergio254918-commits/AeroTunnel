@@ -696,13 +696,21 @@ object NetworkTools {
                 val pingSamples = mutableListOf<Long>()
                 repeat(3) {
                     val sample = measureTimeMillis {
-                        Socket().use { s ->
-                            val targetAddr = if (vpnHttpPort > 0) {
-                                InetSocketAddress("127.0.0.1", vpnHttpPort)
-                            } else {
-                                InetSocketAddress("1.1.1.1", 443)
+                        if (vpnHttpPort > 0) {
+                            val pingConn = URL("http://cp.cloudflare.com/generate_204")
+                                .openConnection(javaProxy) as HttpURLConnection
+                            try {
+                                pingConn.requestMethod = "HEAD"
+                                pingConn.connectTimeout = 3000
+                                pingConn.readTimeout = 3000
+                                pingConn.responseCode
+                            } finally {
+                                pingConn.disconnect()
                             }
-                            s.connect(targetAddr, 2500)
+                        } else {
+                            Socket().use { s ->
+                                s.connect(InetSocketAddress("1.1.1.1", 443), 2500)
+                            }
                         }
                     }
                     pingSamples += sample

@@ -191,7 +191,7 @@ object AeroServerParser {
             path = path,
             tls = tls,
             sni = sni,
-            allowInsecure = true,
+            allowInsecure = false,
             realityFingerprint = fp,
             alpn = alpn,
             httpHostHeader = rawHostHdr
@@ -206,7 +206,7 @@ object AeroServerParser {
 
         val port = (if (parsed.port > 0) parsed.port else 443).coerceIn(1, 65535)
         val queryParams = parseQuery(parsed.rawQuery.orEmpty())
-        val rawNet = (queryParams["type"] ?: "ws").lowercase(Locale.US)
+        val rawNet = (queryParams["type"] ?: "tcp").lowercase(Locale.US)
         val network = when (rawNet) {
             "splithttp" -> "xhttp"
             else -> rawNet
@@ -589,22 +589,25 @@ object AeroServerParser {
         return when {
             uuid.isNotEmpty() -> {
                 val alterId = findValueAfter("AlterId", "Alter ID")?.toIntOrNull() ?: 0
-                val wsPath = findValueAfter("ws path", "WS Path") ?: "/vmess"
+                val wsPath = findValueAfter("ws path", "WS Path")
                 val httpUpgradePath = findValueAfter("httpupgrade path")
                 val grpcService = findValueAfter("grpc serviceName")
                 val grpcMode = findValueAfter("grpc mode") ?: "gun"
                 val networkLine = findValueAfter("network")?.lowercase(Locale.US).orEmpty()
 
                 val network = when {
-                    networkLine.startsWith("ws") || wsPath.isNotBlank() -> "ws"
-                    networkLine.contains("httpupgrade") || !httpUpgradePath.isNullOrBlank() -> "httpupgrade"
-                    networkLine.contains("grpc") || !grpcService.isNullOrBlank() -> "grpc"
+                    networkLine.startsWith("httpupgrade") -> "httpupgrade"
+                    networkLine.startsWith("grpc") -> "grpc"
+                    networkLine.startsWith("ws") -> "ws"
+                    !wsPath.isNullOrBlank() -> "ws"
+                    !httpUpgradePath.isNullOrBlank() -> "httpupgrade"
+                    !grpcService.isNullOrBlank() -> "grpc"
                     else -> "ws"
                 }
                 val path = when (network) {
                     "httpupgrade" -> httpUpgradePath ?: "/vmess-httpupgrade"
                     "grpc" -> grpcService ?: "vmess-grpc"
-                    else -> wsPath
+                    else -> wsPath ?: "/vmess"
                 }
                 val useTls = tlsPorts.isNotEmpty() || plainPorts.any { it in listOf(443, 8443, 2053, 2083, 2087, 2096) }
                 val chosenPort = when {

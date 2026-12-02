@@ -443,6 +443,14 @@ class SshTunnelManager {
             override fun getSoTimeout(): Int = delegate.soTimeout
             override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
             override fun setKeepAlive(on: Boolean) { delegate.keepAlive = on }
+            override fun getInetAddress(): InetAddress? = delegate.inetAddress
+            override fun getPort(): Int = delegate.port
+            override fun getLocalAddress(): InetAddress = delegate.localAddress
+            override fun getLocalPort(): Int = delegate.localPort
+            override fun shutdownInput() = delegate.shutdownInput()
+            override fun shutdownOutput() = delegate.shutdownOutput()
+            override fun isInputShutdown(): Boolean = delegate.isInputShutdown
+            override fun isOutputShutdown(): Boolean = delegate.isOutputShutdown
         }
     }
 

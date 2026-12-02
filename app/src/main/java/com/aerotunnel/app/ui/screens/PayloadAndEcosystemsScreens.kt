@@ -999,39 +999,61 @@ fun SettingsScreen(
             }
         } else {
             // Perfil .ARG v5 AES-256-GCM
-            AeroSettingToggleCard(
-                title = "Bloquear Perfil .ARG v5 (AES-256-GCM)",
-                subtitle = "Cifra Payload, Servidor, Proxy y SNI al exportar (.arg)",
-                checked = isLocked,
-                onCheckedChange = onToggleLockProfile
-            )
-            AeroGlassCard(
-                modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 18.dp,
-                contentPadding = PaddingValues(12.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "CANDADOS GRANULARES & CADUCIDAD .ARG",
-                        color = AeroCyanEnd,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    AeroCheckboxRow("Bloquear Payload", lockPayload) { onToggleGranularLock("payload", it) }
-                    AeroCheckboxRow("Bloquear Servidor / Credenciales", lockServer) { onToggleGranularLock("server", it) }
-                    AeroCheckboxRow("Bloquear Proxy Remoto", lockProxy) { onToggleGranularLock("proxy", it) }
-                    AeroCheckboxRow("Bloquear SNI / BugHost", lockSni) { onToggleGranularLock("sni", it) }
+            if (isLocked) {
+                AeroGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 18.dp,
+                    contentPadding = PaddingValues(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "PERFIL .ARG BLOQUEADO POR EL AUTOR",
+                            color = AeroCyanEnd,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Los candados de Payload, Servidor, Proxy y SNI están protegidos en modo solo lectura. Importa un perfil desbloqueado o restablece tus ajustes para editar.",
+                            color = AeroTextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            } else {
+                AeroSettingToggleCard(
+                    title = "Bloquear Perfil .ARG v5 (AES-256-GCM)",
+                    subtitle = "Cifra Payload, Servidor, Proxy y SNI al exportar (.arg)",
+                    checked = isLocked,
+                    onCheckedChange = onToggleLockProfile
+                )
+                AeroGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 18.dp,
+                    contentPadding = PaddingValues(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "CANDADOS GRANULARES & CADUCIDAD .ARG",
+                            color = AeroCyanEnd,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        AeroCheckboxRow("Bloquear Payload", lockPayload) { onToggleGranularLock("payload", it) }
+                        AeroCheckboxRow("Bloquear Servidor / Credenciales", lockServer) { onToggleGranularLock("server", it) }
+                        AeroCheckboxRow("Bloquear Proxy Remoto", lockProxy) { onToggleGranularLock("proxy", it) }
+                        AeroCheckboxRow("Bloquear SNI / BugHost", lockSni) { onToggleGranularLock("sni", it) }
 
-                    AeroSmallInputBox(
-                        value = expiryDate,
-                        onValueChange = onExpiryDateChange,
-                        placeholder = "Fecha expiración (YYYY-MM-DD, opcional)"
-                    )
-                    AeroSmallInputBox(
-                        value = authorNote,
-                        onValueChange = onAuthorNoteChange,
-                        placeholder = "Nota de autor del perfil .arg (opcional)"
-                    )
+                        AeroSmallInputBox(
+                            value = expiryDate,
+                            onValueChange = onExpiryDateChange,
+                            placeholder = "Fecha expiración (YYYY-MM-DD, opcional)"
+                        )
+                        AeroSmallInputBox(
+                            value = authorNote,
+                            onValueChange = onAuthorNoteChange,
+                            placeholder = "Nota de autor del perfil .arg (opcional)"
+                        )
+                    }
                 }
             }
 

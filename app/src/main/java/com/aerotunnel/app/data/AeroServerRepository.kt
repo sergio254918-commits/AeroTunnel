@@ -29,7 +29,7 @@ data class AeroServer(
     val grpcMode: String = "gun",
     val tls: Boolean = true,
     val sni: String = "",
-    val allowInsecure: Boolean = true,
+    val allowInsecure: Boolean = false,
     val wgPrivateKey: String = "",
     val wgPublicKey: String = "",
     val wgAddress: String = "10.66.66.2/32",

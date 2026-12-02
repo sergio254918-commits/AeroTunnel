@@ -77,9 +77,16 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
 
 ## 5. Compilación y Depuración (Waydroid / ADB)
 
-### Compilar pruebas, Debug y Release APK
+### Compilar pruebas, Debug y Release APK (Linux / macOS / Windows)
+El plugin `google-services` se aplica de forma condicional solo si existe `app/google-services.json`, por lo que el proyecto compila en cualquier sistema tras clonar (solo requiere Android SDK configurado en `ANDROID_HOME` o `local.properties`).
+
+**Linux / macOS:**
 ```bash
 ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+```
+**Windows (PowerShell / CMD):**
+```powershell
+.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease --no-daemon
 ```
 - **APK Release firmada:** `app/build/outputs/apk/release/app-release.apk` (copiada en raíz como `AeroTunnel-Pro-v1.0.apk`)
 - **APK Debug:** `app/build/outputs/apk/debug/app-debug.apk`

@@ -205,7 +205,7 @@ object AeroPcapOverIpServer {
         return try {
             val server = ServerSocket().apply {
                 reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", safePort))
+                bind(InetSocketAddress("127.0.0.1", safePort))
             }
             val boundPort = server.localPort
             serverSocket = server
