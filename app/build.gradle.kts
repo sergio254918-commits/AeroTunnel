@@ -23,10 +23,33 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("AERO_KEYSTORE_PATH")
+        val ksPass = System.getenv("AERO_KEYSTORE_PASSWORD")
+        val ksAlias = System.getenv("AERO_KEY_ALIAS")
+        val keyPass = System.getenv("AERO_KEY_PASSWORD")
+        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !keyPass.isNullOrBlank()) {
+            val ksFile = file(ksPath)
+            if (ksFile.exists()) {
+                create("release") {
+                    storeFile = ksFile
+                    storePassword = ksPass
+                    keyAlias = ksAlias
+                    keyPassword = keyPass
+                }
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "src/main/keepRules/rules.keep"
+            )
         }
     }
     compileOptions {

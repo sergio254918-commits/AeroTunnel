@@ -855,10 +855,7 @@ private fun PcapSubTabContent(
 ) {
     val context = LocalContext.current
     var portInput by remember(pcapOverIpPort) { mutableStateOf(pcapOverIpPort.toString()) }
-    val localIp = remember(pcapOverIpRunning) {
-        NetworkTools.getLocalIpv4Addresses().firstOrNull()?.substringAfter(": ")?.trim() ?: "<IP_ANDROID>"
-    }
-    val wiresharkCmd = "nc $localIp $pcapOverIpPort | wireshark -k -i -"
+    val wiresharkCmd = "adb forward tcp:$pcapOverIpPort tcp:$pcapOverIpPort && nc 127.0.0.1 $pcapOverIpPort | wireshark -k -i -"
 
     Column(
         modifier = modifier
@@ -906,8 +903,8 @@ private fun PcapSubTabContent(
 
         FirewallToggleRowCard(
             title = "Streaming PCAP-over-IP (Wireshark en vivo)",
-            subtitle = if (pcapOverIpRunning) "Activo en :$pcapOverIpPort • Clientes conectados: $pcapOverIpClients"
-            else "Abre servidor TCP en puerto :$pcapOverIpPort para análisis en tiempo real",
+            subtitle = if (pcapOverIpRunning) "Activo en 127.0.0.1:$pcapOverIpPort (solo local / adb forward) • Clientes: $pcapOverIpClients"
+            else "Abre servidor TCP en 127.0.0.1:$pcapOverIpPort (solo local / adb forward) para análisis en tiempo real",
             checked = pcapOverIpEnabled,
             onCheckedChange = onTogglePcapOverIp
         )

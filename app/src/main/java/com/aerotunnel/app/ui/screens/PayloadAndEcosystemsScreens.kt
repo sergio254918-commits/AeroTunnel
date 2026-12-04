@@ -732,6 +732,8 @@ fun SettingsScreen(
     onImportArg: () -> Unit,
     onExportArgFile: (() -> Unit)? = null,
     onImportArgFile: (() -> Unit)? = null,
+    onResetLockedProfile: () -> Unit = {},
+    onClearKnownSshHosts: () -> Unit = {},
     onOpenEcosystems: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -879,7 +881,7 @@ fun SettingsScreen(
 
             AeroSettingToggleCard(
                 title = "Auto-Reconexión Inteligente",
-                subtitle = "Vigila cambios de red (ConnectivityManager) y restaura el enlace",
+                subtitle = "Vigila cambios de red y reintenta sonda activa (reconexión completa en Fase 2)",
                 checked = autoReconnect,
                 onCheckedChange = onToggleAutoReconnect
             )
@@ -909,9 +911,10 @@ fun SettingsScreen(
             )
             AeroSettingToggleCard(
                 title = "Reenvío UDP (BadVPN / Udpgw)",
-                subtitle = "Habilitar soporte para llamadas y juegos online",
-                checked = udpForwarding,
-                onCheckedChange = onToggleUdpForwarding
+                subtitle = "No disponible aún en el motor SSH (Xray ya soporta UDP en protocolos nativos)",
+                checked = false,
+                enabled = false,
+                onCheckedChange = {}
             )
             AeroSettingToggleCard(
                 title = "Modo CPU WakeLock",
@@ -919,6 +922,36 @@ fun SettingsScreen(
                 checked = wakeLock,
                 onCheckedChange = onToggleWakeLock
             )
+            AeroGlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 20.dp,
+                onClick = onClearKnownSshHosts
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "HUELLAS SSH CONOCIDAS (TOFU)",
+                            color = AeroTextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Borrar huellas guardadas si reinstalaste o rotaste tu servidor SSH",
+                            color = AeroTextSecondary,
+                            fontSize = 10.5.sp
+                        )
+                    }
+                    AeroGlossyPill(
+                        text = "LIMPIAR",
+                        onClick = onClearKnownSshHosts
+                    )
+                }
+            }
         } else if (settingsSection == "APPS") {
             // Split Tunneling / Filtro de Apps (HTTP Custom / HTTP Injector)
             AeroGlassCard(
@@ -1005,7 +1038,7 @@ fun SettingsScreen(
                     cornerRadius = 18.dp,
                     contentPadding = PaddingValues(12.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "PERFIL .ARG BLOQUEADO POR EL AUTOR",
                             color = AeroCyanEnd,
@@ -1013,9 +1046,15 @@ fun SettingsScreen(
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            text = "Los candados de Payload, Servidor, Proxy y SNI están protegidos en modo solo lectura. Importa un perfil desbloqueado o restablece tus ajustes para editar.",
+                            text = "Los candados de Payload, Servidor, Proxy y SNI están protegidos en modo solo lectura. Importa otro perfil o restablece tus ajustes para desbloquear.",
                             color = AeroTextSecondary,
                             fontSize = 11.sp
+                        )
+                        AeroGlossyPill(
+                            text = "RESTABLECER Y DESBLOQUEAR PERFIL",
+                            isGreen = false,
+                            onClick = onResetLockedProfile,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -1165,12 +1204,13 @@ private fun AeroSettingToggleCard(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     AeroGlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
-        onClick = { onCheckedChange(!checked) }
+        onClick = if (enabled) ({ onCheckedChange(!checked) }) else null
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1180,7 +1220,7 @@ private fun AeroSettingToggleCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    color = AeroTextPrimary,
+                    color = if (enabled) AeroTextPrimary else AeroTextSecondary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.5.sp
                 )
@@ -1194,7 +1234,8 @@ private fun AeroSettingToggleCard(
             Spacer(modifier = Modifier.width(8.dp))
             Switch(
                 checked = checked,
-                onCheckedChange = onCheckedChange,
+                enabled = enabled,
+                onCheckedChange = if (enabled) onCheckedChange else null,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
                     checkedTrackColor = AeroCyanStart,

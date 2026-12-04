@@ -60,6 +60,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SNIHostName
@@ -102,6 +103,7 @@ class AeroVpnService : VpnService() {
     private val tunBytesCounter = AtomicLong(0L)
     private val sessionGen = AtomicLong(0L)
     private val tunOutLock = Any()
+    private val localProxyClients: MutableSet<Socket> = Collections.synchronizedSet(HashSet())
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
@@ -196,6 +198,7 @@ class AeroVpnService : VpnService() {
                 val recordPcap = intent.getBooleanExtra(EXTRA_RECORD_PCAP, false)
                 val pcapOverIpEnabled = intent.getBooleanExtra(EXTRA_PCAP_OVER_IP_ENABLED, false)
                 val pcapOverIpPort = intent.getIntExtra(EXTRA_PCAP_OVER_IP_PORT, 1234).coerceIn(1024, 65535)
+                val maskSensitiveLogs = intent.getBooleanExtra(EXTRA_MASK_SENSITIVE_LOGS, false)
 
                 startVpnTunnel(
                     server = server,
@@ -229,7 +232,8 @@ class AeroVpnService : VpnService() {
                     enableAdBlocklist = enableAdBlocklist,
                     recordPcap = recordPcap,
                     pcapOverIpEnabled = pcapOverIpEnabled,
-                    pcapOverIpPort = pcapOverIpPort
+                    pcapOverIpPort = pcapOverIpPort,
+                    maskSensitiveLogs = maskSensitiveLogs
                 )
                 return START_NOT_STICKY
             }
@@ -270,7 +274,8 @@ class AeroVpnService : VpnService() {
         enableAdBlocklist: Boolean,
         recordPcap: Boolean,
         pcapOverIpEnabled: Boolean,
-        pcapOverIpPort: Int
+        pcapOverIpPort: Int,
+        maskSensitiveLogs: Boolean = false
     ) {
         val currentGen = sessionGen.incrementAndGet()
         cleanupTunnelResources()
@@ -281,11 +286,13 @@ class AeroVpnService : VpnService() {
         val proto = server.protocol.uppercase(Locale.US)
         val isLocalInspectorMode = ecosystem == "LOCAL_INSPECTOR" || connectionMode == "LOCAL_INSPECTOR"
         val effectiveModeLabel = if (isLocalInspectorMode) "LOCAL_INSPECTOR" else connectionMode
+        val displayEndpoint = if (maskSensitiveLogs) "🔒 [Protegido]" else "$serverHost:$serverPort"
+        val displayName = if (maskSensitiveLogs && !isLocalInspectorMode) "🔒 Nodo Protegido" else serverName
 
         _vpnState.value = _vpnState.value.copy(
             isConnected = false,
             isConnecting = true,
-            serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else serverName.ifBlank { "Sin nodo" },
+            serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else displayName.ifBlank { "Sin nodo" },
             ecosystem = ecosystem,
             tunnelMethod = tunnelMethod,
             activeModeLabel = effectiveModeLabel,
@@ -296,7 +303,7 @@ class AeroVpnService : VpnService() {
         val notification = buildForegroundNotification(
             title = "AeroTunnel Pro • $effectiveModeLabel",
             text = if (isLocalInspectorMode) "Inspección de tráfico local y Firewall..."
-            else "Conectando a $serverName ($serverHost:$serverPort)..."
+            else "Conectando a $displayName ($displayEndpoint)..."
         )
         val fgsOk = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -380,11 +387,15 @@ class AeroVpnService : VpnService() {
             val effectiveSni = server.sni.ifBlank { sniHost.ifBlank { server.host } }
 
             if (!isLocalInspectorMode) {
-                if (proto in listOf("OPENVPN", "HYSTERIA1", "SLOWUDP")) {
-                    stopCurrentSession(
-                        "✗ Protocolo $proto no disponible: el motor integrado (Xray-core + JSch) no soporta $proto nativamente.",
-                        isError = true
-                    )
+                if (proto in listOf("OPENVPN", "HYSTERIA1", "SLOWUDP", "SSH_SLOWDNS") ||
+                    effectiveModeLabel == "SLOWDNS"
+                ) {
+                    val reason = if (proto == "SSH_SLOWDNS" || effectiveModeLabel == "SLOWDNS") {
+                        "✗ SlowDNS aún no está integrado en el motor nativo."
+                    } else {
+                        "✗ Protocolo $proto no disponible: el motor integrado (Xray-core + JSch) no soporta $proto nativamente."
+                    }
+                    stopCurrentSession(reason, isError = true)
                     return@launch
                 }
                 if (serverHost.isBlank() && proto != "XRAY_JSON") {
@@ -412,37 +423,27 @@ class AeroVpnService : VpnService() {
                     val isTcpXray = proto in listOf("VMESS", "VLESS", "TROJAN", "SHADOWSOCKS") &&
                         !server.network.equals("kcp", ignoreCase = true)
                     if (isTcpXray) {
-                        emitLog("[Verificación] Probando conectividad TCP real a $serverHost:$serverPort...")
+                        emitLog("[Verificación] Probando conectividad TCP real a $displayEndpoint...")
                         val tcpPing = measureTcpPing(serverHost, serverPort)
                         if (tcpPing == null) {
                             stopCurrentSession(
-                                "✗ Servidor inalcanzable: $serverHost:$serverPort no respondió TCP. Verifica host, puerto o tu internet.",
+                                "✗ Servidor inalcanzable: $displayEndpoint no respondió TCP. Verifica host, puerto o tu internet.",
                                 isError = true
                             )
                             return@launch
                         }
                         initialPing = tcpPing
-                        emitLog("[Xray-core] Puerto TCP $serverHost:$serverPort accesible (${initialPing} ms) [OK]")
+                        emitLog("[Xray-core] Puerto TCP $displayEndpoint accesible (${initialPing} ms) [OK]")
                     } else {
-                        emitLog("[Xray-core] Preparando enlace $proto ($serverHost:$serverPort)...")
+                        emitLog("[Xray-core] Preparando enlace $proto ($displayEndpoint)...")
                     }
                 } else if (isSshFamily) {
                     if (server.username.isBlank()) {
-                        stopCurrentSession("✗ Falta usuario SSH en el nodo ${server.name}.", isError = true)
+                        stopCurrentSession("✗ Falta usuario SSH en el nodo ${displayName.ifBlank { server.name }}.", isError = true)
                         return@launch
                     }
-                    if (proto == "SSH_SLOWDNS" || effectiveModeLabel == "SLOWDNS") {
-                        val dnsttBinary = File(applicationInfo.nativeLibraryDir, "libdnstt.so")
-                        if (!dnsttBinary.exists() || !dnsttBinary.canExecute()) {
-                            stopCurrentSession(
-                                "✗ Falta el módulo nativo SlowDNS (libdnstt.so) en ${applicationInfo.nativeLibraryDir}. Agrega el binario dnstt-client compilado por ABI.",
-                                isError = true
-                            )
-                            return@launch
-                        }
-                        emitLog("[SlowDNS] NS=${server.nsDomain.ifBlank { effectiveSni }} • PubKey=${server.dnsPublicKey.take(12)} • Resolver=$effectiveDnsPrimary:53 [OK]")
-                    }
-                    emitLog("[$proto] Conectando SSH ${server.username}@$serverHost:$serverPort ($effectiveModeLabel)...")
+                    val displayUser = if (maskSensitiveLogs) "***" else server.username
+                    emitLog("[$proto] Conectando SSH $displayUser@$displayEndpoint ($effectiveModeLabel)...")
                     val t0 = System.currentTimeMillis()
                     val sshOk = sshTunnel.connect(
                         host = serverHost,
@@ -460,12 +461,14 @@ class AeroVpnService : VpnService() {
                         remoteProxyUser = effectiveProxyUser,
                         remoteProxyPass = effectiveProxyPass,
                         privateKeyPem = server.sshPrivateKey,
-                        enableCompression = server.sshCompression
+                        enableCompression = server.sshCompression,
+                        hostKeyStore = AeroPrefs(this@AeroVpnService),
+                        maskHostInLogs = maskSensitiveLogs
                     )
                     initialPing = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     if (!sshOk) {
                         stopCurrentSession(
-                            "✗ Error SSH con $serverHost:$serverPort: verifica usuario, contraseña, host o proxy.",
+                            "✗ Error SSH con $displayEndpoint: verifica usuario, contraseña, host o proxy.",
                             isError = true
                         )
                         return@launch
@@ -488,6 +491,7 @@ class AeroVpnService : VpnService() {
                     } else {
                         serverPort
                     }
+                    val displayProxyEndpoint = if (maskSensitiveLogs) "🔒 [Protegido]" else "$useProxyHost:$useProxyPort"
                     val effectiveMethod = if (enableSslSni) "SSL" else tunnelMethod
                     val expandedChunks = if (enablePayload) {
                         NetworkTools.expandPayload(
@@ -516,12 +520,12 @@ class AeroVpnService : VpnService() {
                     }
                     if (!handshakeOk) {
                         stopCurrentSession(
-                            "✗ Handshake $effectiveMethod fallido con $useProxyHost:$useProxyPort. El servidor rechazó o no respondió.",
+                            "✗ Handshake $effectiveMethod fallido con $displayProxyEndpoint. El servidor rechazó o no respondió.",
                             isError = true
                         )
                         return@launch
                     }
-                    emitLog("Handshake $effectiveMethod exitoso con $useProxyHost:$useProxyPort (${initialPing} ms) [OK]")
+                    emitLog("Handshake $effectiveMethod exitoso con $displayProxyEndpoint (${initialPing} ms) [OK]")
                     localHttpPort = startLocalTunnelProxy(
                         serverHost = useProxyHost,
                         serverPort = useProxyPort,
@@ -666,6 +670,14 @@ class AeroVpnService : VpnService() {
                 }
             }
 
+            if ((enableFirewall || enableAdBlocklist) && !tapActive) {
+                stopCurrentSession(
+                    "✗ No se pudo activar TapBridge para el Firewall. Conexión detenida por seguridad.",
+                    isError = true
+                )
+                return@launch
+            }
+
             if (!xrayStarted) {
                 val directTunFd = runCatching {
                     ParcelFileDescriptor.dup(establishedFd.fileDescriptor).detachFd()
@@ -682,7 +694,7 @@ class AeroVpnService : VpnService() {
 
             if (!xrayStarted) {
                 stopCurrentSession(
-                    "✗ El motor Xray-core no pudo iniciar con la configuración de ${server.name}. Revisa parámetros en Logs.",
+                    "✗ El motor Xray-core no pudo iniciar con la configuración de $displayName. Revisa parámetros en Logs.",
                     isError = true
                 )
                 return@launch
@@ -694,7 +706,7 @@ class AeroVpnService : VpnService() {
                 val realDelay = verifyRealTunnelDelay()
                 if (realDelay == null) {
                     stopCurrentSession(
-                        "✗ El servidor $serverHost:$serverPort no respondió tráfico real por $proto. Verifica UUID/Password/SNI/Path o si tu cuenta expiró.",
+                        "✗ El servidor $displayEndpoint no respondió tráfico real por $proto. Verifica UUID/Password/SNI/Path o si tu cuenta expiró.",
                         isError = true
                     )
                     return@launch
@@ -724,7 +736,7 @@ class AeroVpnService : VpnService() {
             _vpnState.value = AeroVpnStatus(
                 isConnected = true,
                 isConnecting = false,
-                serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else serverName,
+                serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else displayName,
                 ecosystem = ecosystem,
                 tunnelMethod = tunnelMethod,
                 speedText = "↓ 0.0 KB/s • ↑ 0.0 KB/s",
@@ -793,7 +805,7 @@ class AeroVpnService : VpnService() {
                             consecutiveFailures++
                             emitLog("[Monitor] Sonda real de túnel sin respuesta ($consecutiveFailures/3)...")
                             if (consecutiveFailures >= 2 && autoReconnect) {
-                                emitLog("[Auto-Reconexión] Probando enlace con $serverHost:$serverPort...")
+                                emitLog("[Auto-Reconexión] Probando enlace con $displayEndpoint...")
                                 val retryPing = verifyRealTunnelDelay()
                                 if (retryPing != null) {
                                     currentPing = retryPing
@@ -803,7 +815,7 @@ class AeroVpnService : VpnService() {
                             }
                             if (consecutiveFailures >= 3) {
                                 stopCurrentSession(
-                                    "✗ Conexión perdida: el túnel con $serverHost:$serverPort dejó de responder.",
+                                    "✗ Conexión perdida: el túnel con $displayEndpoint dejó de responder.",
                                     isError = true
                                 )
                                 break
@@ -1014,22 +1026,27 @@ class AeroVpnService : VpnService() {
                     } catch (_: Exception) {
                         break
                     }
+                    localProxyClients.add(client)
                     launch {
-                        runCatching {
-                            handleLocalTunnelClient(
-                                client = client,
-                                serverHost = serverHost,
-                                serverPort = serverPort,
-                                tunnelMethod = tunnelMethod,
-                                sniHost = sniHost,
-                                rawPayload = rawPayload,
-                                useRemoteProxy = useRemoteProxy,
-                                proxyUser = proxyUser,
-                                proxyPass = proxyPass,
-                                fragmentTls = fragmentTls
-                            )
+                        try {
+                            runCatching {
+                                handleLocalTunnelClient(
+                                    client = client,
+                                    serverHost = serverHost,
+                                    serverPort = serverPort,
+                                    tunnelMethod = tunnelMethod,
+                                    sniHost = sniHost,
+                                    rawPayload = rawPayload,
+                                    useRemoteProxy = useRemoteProxy,
+                                    proxyUser = proxyUser,
+                                    proxyPass = proxyPass,
+                                    fragmentTls = fragmentTls
+                                )
+                            }
+                        } finally {
+                            localProxyClients.remove(client)
+                            runCatching { client.close() }
                         }
-                        runCatching { client.close() }
                     }
                 }
             }
@@ -1040,8 +1057,90 @@ class AeroVpnService : VpnService() {
     private fun stopLocalTunnelProxy() {
         runCatching { localProxyServer?.close() }
         localProxyServer = null
+        synchronized(localProxyClients) {
+            localProxyClients.forEach { sock -> runCatching { sock.close() } }
+            localProxyClients.clear()
+        }
         localProxyJob?.cancel()
         localProxyJob = null
+    }
+
+    private suspend fun openTunnelUpstreamSocket(
+        serverHost: String,
+        serverPort: Int,
+        tunnelMethod: String,
+        sniHost: String,
+        rawPayload: String,
+        useRemoteProxy: Boolean,
+        proxyUser: String,
+        proxyPass: String,
+        targetHost: String,
+        targetPort: Int
+    ): Socket {
+        val isCustomProxyNode = useRemoteProxy || serverHost !in DEFAULT_DIRECT_HOSTS
+        val sock = Socket()
+        try {
+            if (!protect(sock)) {
+                error("VpnService.protect falló para socket upstream")
+            }
+            if (!isCustomProxyNode) {
+                sock.connect(InetSocketAddress(targetHost, targetPort), 8000)
+                sock.soTimeout = 0
+                return sock
+            }
+
+            sock.connect(InetSocketAddress(serverHost, serverPort), 5000)
+            sock.soTimeout = 5000
+
+            val activeSock: Socket = if (tunnelMethod.equals("SSL", ignoreCase = true)) {
+                val cleanSni = sniHost.trim().substringBefore(';').trim().ifBlank { serverHost }
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                (sslFactory.createSocket(sock, cleanSni, serverPort, true) as SSLSocket).apply {
+                    val params = sslParameters
+                    if (cleanSni.isNotBlank() &&
+                        !cleanSni.contains(':') &&
+                        !Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(cleanSni)
+                    ) {
+                        params.serverNames = listOf(SNIHostName(cleanSni))
+                    }
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    sslParameters = params
+                    startHandshake()
+                }
+            } else {
+                sock
+            }
+
+            val chunks = NetworkTools.expandPayload(
+                rawPayload = rawPayload,
+                serverHost = targetHost,
+                serverPort = targetPort,
+                sniHost = sniHost,
+                proxyUser = proxyUser,
+                proxyPass = proxyPass
+            )
+            val useDelay = NetworkTools.hasDelaySplit(rawPayload)
+            val upOut = activeSock.getOutputStream()
+            chunks.forEachIndexed { idx, chunk ->
+                upOut.write(chunk.toByteArray(Charsets.ISO_8859_1))
+                upOut.flush()
+                if (idx < chunks.lastIndex) {
+                    delay(if (useDelay) 250L else 35L)
+                }
+            }
+            val proxyHdr = readHttpHeaderBytes(activeSock.getInputStream())
+                ?: error("Sin respuesta HTTP del proxy $serverHost:$serverPort")
+            val status = String(proxyHdr.bytes, 0, proxyHdr.headerEndIndex, Charsets.ISO_8859_1)
+                .lineSequence().firstOrNull().orEmpty()
+            if (!HTTP_SUCCESS_STATUS_REGEX.containsMatchIn(status)) {
+                error("Proxy upstream rechazó ($status)")
+            }
+            activeSock.soTimeout = 0
+            return activeSock
+        } catch (err: Throwable) {
+            runCatching { sock.close() }
+            throw err
+        }
     }
 
     private suspend fun handleLocalTunnelClient(
@@ -1074,84 +1173,22 @@ class AeroVpnService : VpnService() {
         val leftoverLen = (headerData.bytes.size - leftoverOffset).coerceAtLeast(0)
 
         var upstream: Socket? = null
-        var sshChannel: com.jcraft.jsch.ChannelDirectTCPIP? = null
         try {
             if (method == "CONNECT") {
                 val (targetHost, targetPort) = parseHostPort(target, 443)
-
-                if (sshTunnel.isConnected()) {
-                    sshChannel = sshTunnel.openDirectChannel(targetHost, targetPort)
-                }
-
-                if (sshChannel != null) {
-                    client.soTimeout = 0
-                    clientOut.write(
-                        "HTTP/1.1 200 Connection Established\r\nProxy-Agent: AeroTunnel-SSH/3.0\r\n\r\n"
-                            .toByteArray(Charsets.ISO_8859_1)
-                    )
-                    clientOut.flush()
-
-                    val chIn = sshChannel.inputStream
-                    val chOut = sshChannel.outputStream
-                    if (leftoverLen > 0) {
-                        chOut.write(headerData.bytes, leftoverOffset, leftoverLen)
-                        chOut.flush()
-                        tunBytesCounter.addAndGet(leftoverLen.toLong())
-                    }
-                    relayStreams(clientIn, clientOut, chIn, chOut, fragmentFirstClientTls = false)
-                    return
-                }
-
-                val isCustomProxyNode = useRemoteProxy || serverHost !in DEFAULT_DIRECT_HOSTS
-                if (isCustomProxyNode) {
-                    val sock = Socket()
-                    try {
-                        if (!protect(sock)) {
-                            error("VpnService.protect falló para proxy upstream")
-                        }
-                        sock.connect(InetSocketAddress(serverHost, serverPort), 5000)
-                        sock.soTimeout = 5000
-                        val chunks = NetworkTools.expandPayload(
-                            rawPayload = rawPayload,
-                            serverHost = targetHost,
-                            serverPort = targetPort,
-                            sniHost = sniHost,
-                            proxyUser = proxyUser,
-                            proxyPass = proxyPass
-                        )
-                        val upOut = sock.getOutputStream()
-                        chunks.forEach { chunk ->
-                            upOut.write(chunk.toByteArray(Charsets.ISO_8859_1))
-                            upOut.flush()
-                        }
-                        val proxyHdr = readHttpHeaderBytes(sock.getInputStream())
-                            ?: error("Sin respuesta HTTP del proxy $serverHost:$serverPort")
-                        val status = String(proxyHdr.bytes, 0, proxyHdr.headerEndIndex, Charsets.ISO_8859_1)
-                            .lineSequence().firstOrNull().orEmpty()
-                        if (!status.contains(" 200") && !status.contains(" 101")) {
-                            error("Proxy upstream rechazó ($status)")
-                        }
-                        sock.soTimeout = 0
-                        upstream = sock
-                    } catch (err: Throwable) {
-                        runCatching { sock.close() }
-                        throw err
-                    }
-                } else {
-                    val sock = Socket()
-                    try {
-                        if (!protect(sock)) {
-                            error("VpnService.protect falló para conexión directa")
-                        }
-                        sock.connect(InetSocketAddress(targetHost, targetPort), 8000)
-                        sock.soTimeout = 0
-                        upstream = sock
-                    } catch (err: Throwable) {
-                        runCatching { sock.close() }
-                        throw err
-                    }
-                }
-                val activeUpstream = upstream ?: error("Upstream nulo")
+                val activeUpstream = openTunnelUpstreamSocket(
+                    serverHost = serverHost,
+                    serverPort = serverPort,
+                    tunnelMethod = tunnelMethod,
+                    sniHost = sniHost,
+                    rawPayload = rawPayload,
+                    useRemoteProxy = useRemoteProxy,
+                    proxyUser = proxyUser,
+                    proxyPass = proxyPass,
+                    targetHost = targetHost,
+                    targetPort = targetPort
+                )
+                upstream = activeUpstream
                 client.soTimeout = 0
 
                 clientOut.write(
@@ -1193,32 +1230,22 @@ class AeroVpnService : VpnService() {
                     append("Connection: close\r\n\r\n")
                 }.toByteArray(Charsets.ISO_8859_1)
 
-                if (sshTunnel.isConnected()) {
-                    sshChannel = sshTunnel.openDirectChannel(targetHost, targetPort)
-                }
-
-                if (sshChannel != null) {
-                    client.soTimeout = 0
-                    val chIn = sshChannel.inputStream
-                    val chOut = sshChannel.outputStream
-                    chOut.write(rebuilt)
-                    if (leftoverLen > 0) {
-                        chOut.write(headerData.bytes, leftoverOffset, leftoverLen)
-                    }
-                    chOut.flush()
-                    tunBytesCounter.addAndGet((rebuilt.size + leftoverLen).toLong())
-                    relayStreams(clientIn, clientOut, chIn, chOut, fragmentFirstClientTls = false)
-                    return
-                }
-
-                upstream = Socket().apply {
-                    protect(this)
-                    connect(InetSocketAddress(targetHost, targetPort), 8000)
-                    soTimeout = 0
-                }
+                val activeUpstream = openTunnelUpstreamSocket(
+                    serverHost = serverHost,
+                    serverPort = serverPort,
+                    tunnelMethod = tunnelMethod,
+                    sniHost = sniHost,
+                    rawPayload = rawPayload,
+                    useRemoteProxy = useRemoteProxy,
+                    proxyUser = proxyUser,
+                    proxyPass = proxyPass,
+                    targetHost = targetHost,
+                    targetPort = targetPort
+                )
+                upstream = activeUpstream
                 client.soTimeout = 0
 
-                val upOut = upstream.getOutputStream()
+                val upOut = activeUpstream.getOutputStream()
                 upOut.write(rebuilt)
                 if (leftoverLen > 0) {
                     upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
@@ -1228,7 +1255,7 @@ class AeroVpnService : VpnService() {
 
                 relayTunnelBidirectional(
                     client = client,
-                    upstream = upstream,
+                    upstream = activeUpstream,
                     fragmentFirstClientTls = false
                 )
             }
@@ -1238,26 +1265,8 @@ class AeroVpnService : VpnService() {
                 clientOut.flush()
             }
         } finally {
-            runCatching { sshChannel?.disconnect() }
             runCatching { upstream?.close() }
         }
-    }
-
-    private suspend fun relayStreams(
-        clientIn: InputStream,
-        clientOut: OutputStream,
-        upIn: InputStream,
-        upOut: OutputStream,
-        fragmentFirstClientTls: Boolean
-    ) = coroutineScope {
-        val j1 = launch(Dispatchers.IO) {
-            copyTunnelStream(clientIn, upOut, fragmentFirstTls = fragmentFirstClientTls)
-        }
-        val j2 = launch(Dispatchers.IO) {
-            copyTunnelStream(upIn, clientOut, fragmentFirstTls = false)
-        }
-        j1.join()
-        j2.join()
     }
 
     private suspend fun relayTunnelBidirectional(
@@ -1421,16 +1430,15 @@ class AeroVpnService : VpnService() {
                         raw.connect(InetSocketAddress(serverHost, serverPort), 3500)
                         (sslFactory.createSocket(raw, cleanSni.ifBlank { serverHost }, serverPort, true) as SSLSocket).use { ssl ->
                             ssl.soTimeout = 3500
+                            val params = ssl.sslParameters
                             if (cleanSni.isNotBlank() &&
                                 !cleanSni.contains(':') &&
                                 !Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(cleanSni)
                             ) {
-                                runCatching {
-                                    val params = ssl.sslParameters
-                                    params.serverNames = listOf(SNIHostName(cleanSni))
-                                    ssl.sslParameters = params
-                                }
+                                params.serverNames = listOf(SNIHostName(cleanSni))
                             }
+                            params.endpointIdentificationAlgorithm = "HTTPS"
+                            ssl.sslParameters = params
                             ssl.startHandshake()
                             banner = "TLS ${ssl.session.protocol}"
                         }
@@ -1640,9 +1648,7 @@ class AeroVpnService : VpnService() {
             tapBridgeActive = false,
             lastError = if (isError) reason else ""
         )
-        serviceScope.launch {
-            emitLog(reason)
-        }
+        _vpnLogs.tryEmit(reason)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1796,7 +1802,9 @@ class AeroVpnService : VpnService() {
         const val EXTRA_RECORD_PCAP = "extra_record_pcap"
         const val EXTRA_PCAP_OVER_IP_ENABLED = "extra_pcap_over_ip_enabled"
         const val EXTRA_PCAP_OVER_IP_PORT = "extra_pcap_over_ip_port"
+        const val EXTRA_MASK_SENSITIVE_LOGS = "extra_mask_sensitive_logs"
 
+        private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
         private const val XRAY_SOCKS_PORT = 10808
         private const val XRAY_HTTP_PORT = 10809
 

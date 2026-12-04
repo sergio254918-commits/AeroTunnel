@@ -5,6 +5,7 @@ import com.aerotunnel.app.data.AeroServer
 import com.aerotunnel.app.data.AeroServerParser
 import com.aerotunnel.app.data.FirewallRule
 import com.aerotunnel.app.data.FirewallRuleType
+import com.aerotunnel.app.data.PureJsonParser
 import com.aerotunnel.app.inspector.AeroFirewallEngine
 import com.aerotunnel.app.inspector.AeroHarWriter
 import com.aerotunnel.app.inspector.AeroPacketParser
@@ -12,15 +13,21 @@ import com.aerotunnel.app.inspector.AeroPcapWriter
 import com.aerotunnel.app.inspector.CapturedHttpEntry
 import com.aerotunnel.app.network.NetworkTools
 import com.aerotunnel.app.vpn.AeroVpnService
+import com.aerotunnel.app.vpn.InMemorySshHostKeyStore
+import com.aerotunnel.app.vpn.TofuHostKeyRepository
 import com.aerotunnel.app.vpn.XrayConfigBuilder
+import com.jcraft.jsch.HostKeyRepository
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
@@ -428,6 +435,181 @@ class AeroTunnelProSuiteTest {
         assertTrue(out.contains("\n\r"))
         assertFalse(out.contains("[random]"))
         assertFalse(out.contains("[auth]"))
+    }
+
+    @Test
+    fun wifiProxyServer_requiresAuthAndBlocksForbiddenTargets() {
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("127.0.0.1"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("::1"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("localhost"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("192.168.1.1"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("10.0.0.1"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("169.254.169.254"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("100.64.0.1"))
+        assertTrue(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("fc00::1"))
+        assertFalse(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("1.1.1.1"))
+        assertFalse(NetworkTools.AeroWifiProxyServer.isForbiddenProxyTarget("93.184.216.34"))
+
+        try {
+            val startRes = NetworkTools.AeroWifiProxyServer.start(
+                port = 0,
+                requireAuth = true,
+                authUser = "aero",
+                authPass = "testpass123"
+            )
+            assertTrue(startRes.success)
+            val port = NetworkTools.AeroWifiProxyServer.activePort.value
+            assertTrue(port > 0)
+
+            Socket().use { client ->
+                client.connect(InetSocketAddress("127.0.0.1", port), 2000)
+                client.soTimeout = 2000
+                client.getOutputStream().write(
+                    "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n"
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                client.getOutputStream().flush()
+                val statusLine = client.getInputStream().bufferedReader().readLine().orEmpty()
+                assertTrue("Expected 407, got: $statusLine", statusLine.startsWith("HTTP/1.1 407"))
+            }
+
+            val creds = Base64.getEncoder().encodeToString("aero:testpass123".toByteArray(StandardCharsets.UTF_8))
+            Socket().use { client ->
+                client.connect(InetSocketAddress("127.0.0.1", port), 2000)
+                client.soTimeout = 2000
+                client.getOutputStream().write(
+                    ("CONNECT 127.0.0.1:1234 HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n" +
+                        "Proxy-Authorization: Basic $creds\r\n\r\n")
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                client.getOutputStream().flush()
+                val statusLine = client.getInputStream().bufferedReader().readLine().orEmpty()
+                assertTrue("Expected 403, got: $statusLine", statusLine.startsWith("HTTP/1.1 403"))
+            }
+        } finally {
+            NetworkTools.AeroWifiProxyServer.stop()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test
+    fun xrayConfigBuilder_blocksNetworkInjectionLoopbackAndVisionMux() {
+        val maliciousVless = AeroServer(
+            id = "vless_inj",
+            name = "Inj",
+            host = "vless.example.com",
+            port = 443,
+            protocol = "VLESS",
+            uuid = "11111111-2222-3333-4444-555555555555",
+            network = "ws\",\"evil\":1,\"x\":\"",
+            flow = "xtls-rprx-vision",
+            muxEnabled = true,
+            tls = true
+        )
+        val built = XrayConfigBuilder.buildXrayConfigJson(
+            server = maliciousVless,
+            enableTunInbound = true,
+            bypassLan = true
+        )
+        val parsedRoot = PureJsonParser(built).parseRootObject()
+        assertNotNull(parsedRoot)
+        assertTrue(built.contains("\"network\": \"tcp\""))
+        assertFalse(built.contains("\"mux\""))
+
+        val routing = parsedRoot!!["routing"] as Map<String, Any?>
+        val rules = routing["rules"] as List<Map<String, Any?>>
+        val directRule = rules.first { it["outboundTag"] == "direct" }
+        val directIps = directRule["ip"] as List<String>
+        assertFalse(directIps.contains("127.0.0.0/8"))
+        val loopbackBlackhole = rules.first {
+            it["outboundTag"] == "blackhole" && ((it["ip"] as? List<*>)?.contains("127.0.0.0/8") == true)
+        }
+        assertTrue((loopbackBlackhole["ip"] as List<*>).contains("::1/128"))
+
+        val unsafeCustom = """
+            {
+              "inbounds": [
+                {"tag":"my-socks","protocol":"socks","listen":"0.0.0.0","port":1080},
+                {"tag":"bad","protocol":"dokodemo-door","listen":"0.0.0.0","port":9999},
+                {"tag":"old-tun","protocol":"tun","settings":{"name":"tun1"}}
+              ],
+              "outbounds": [{"tag":"proxy","protocol":"freedom","settings":{}}]
+            }
+        """.trimIndent()
+        val parsedCustom = AeroServerParser.parseFromTextOrUri(unsafeCustom)!!
+        val sanitized = XrayConfigBuilder.buildXrayConfigJson(parsedCustom, enableTunInbound = true)
+        val sanRoot = PureJsonParser(sanitized).parseRootObject()!!
+        val sanInbounds = sanRoot["inbounds"] as List<Map<String, Any?>>
+        assertFalse(sanInbounds.any { it["protocol"] == "dokodemo-door" })
+        assertEquals(1, sanInbounds.count { it["protocol"] == "tun" })
+        val socksInb = sanInbounds.first { it["tag"] == "my-socks" }
+        assertEquals("127.0.0.1", socksInb["listen"])
+
+        val wgIpv6 = AeroServer(
+            id = "wg6",
+            name = "WG6",
+            host = "2001:db8::1",
+            port = 51820,
+            protocol = "WIREGUARD",
+            wgPrivateKey = "PRIV=",
+            wgPublicKey = "PUB="
+        )
+        val wgJson = XrayConfigBuilder.buildXrayConfigJson(wgIpv6)
+        assertTrue(wgJson.contains("\"[2001:db8::1]:51820\""))
+    }
+
+    @Test
+    fun serverParser_parsesUnencodedFragmentsAndIpv6Endpoints() {
+        val vlessEmoji = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls#🇺🇸 US | Fast Node"
+        val parsedVless = AeroServerParser.parseFromTextOrUri(vlessEmoji)
+        assertNotNull(parsedVless)
+        assertEquals("🇺🇸 US | Fast Node", parsedVless!!.name)
+
+        val ssCreds = Base64.getEncoder().encodeToString("aes-256-gcm:secret".toByteArray(StandardCharsets.UTF_8))
+        val parsedSs = AeroServerParser.parseFromTextOrUri("ss://$ssCreds@[2001:db8::1]:8388#IPv6-SS")
+        assertNotNull(parsedSs)
+        assertEquals("2001:db8::1", parsedSs!!.host)
+        assertEquals(8388, parsedSs.port)
+
+        val wgIni = """
+            [Interface]
+            PrivateKey = PRIVKEY=
+            Address = 10.66.66.2/32
+            [Peer]
+            PublicKey = PUBKEY=
+            Endpoint = [2001:db8::1]:51820
+        """.trimIndent()
+        val parsedWg = AeroServerParser.parseFromTextOrUri(wgIni)
+        assertNotNull(parsedWg)
+        assertEquals("2001:db8::1", parsedWg!!.host)
+        assertEquals(51820, parsedWg.port)
+    }
+
+    @Test
+    fun pureJsonParser_rejectsDeepNestingSafely() {
+        val deepObj = "{".repeat(100) + "}".repeat(100)
+        assertNull(AeroProfile.fromArgJson(deepObj))
+        assertNull(runCatching { PureJsonParser(deepObj).parseRootObject() }.getOrNull())
+
+        val deepArr = """{"app":"AERO_TUNNEL_PRO","a":""" + "[".repeat(100) + "1" + "]".repeat(100) + "}"
+        assertNull(AeroProfile.fromArgJson(deepArr))
+    }
+
+    @Test
+    fun sshTofuHostKeyRepository_pinsFirstKeyAndRejectsMismatch() {
+        val store = InMemorySshHostKeyStore()
+        val logs = mutableListOf<String>()
+        val repo = TofuHostKeyRepository("ssh.test:22", store, { logs += it })
+
+        val keyA = byteArrayOf(1, 2, 3, 4, 5, 6)
+        val keyB = byteArrayOf(9, 8, 7, 6, 5, 4)
+
+        assertEquals(HostKeyRepository.OK, repo.check("ssh.test", keyA))
+        assertNotNull(store.getFingerprint("ssh.test:22"))
+        assertEquals(HostKeyRepository.OK, repo.check("ssh.test", keyA))
+        assertEquals(HostKeyRepository.CHANGED, repo.check("ssh.test", keyB))
+        assertTrue(logs.any { it.contains("TOFU") })
+        assertTrue(logs.any { it.contains("MITM") })
     }
 
     private fun wrapIpv4Tcp(

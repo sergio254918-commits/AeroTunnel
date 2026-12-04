@@ -7,6 +7,8 @@ import java.util.Locale
 
 object XrayConfigBuilder {
 
+    private val ALLOWED_XRAY_NETWORKS = setOf("tcp", "raw", "ws", "httpupgrade", "xhttp", "grpc", "kcp")
+
     fun buildXrayConfigJson(
         server: AeroServer,
         socksPort: Int = 10808,
@@ -49,10 +51,18 @@ object XrayConfigBuilder {
             server.sni.trim().ifBlank { server.host.trim() }
         }
         val effectiveHeaderHost = server.httpHostHeader.trim().ifBlank { effectiveSni }
-        val rawNet = server.network.trim().lowercase(Locale.US).ifBlank { "ws" }
-        val net = if (rawNet == "splithttp") "xhttp" else rawNet
+        val rawNet = server.network.trim().lowercase(Locale.US).ifBlank {
+            if (proto == "VMESS") "ws" else "tcp"
+        }
+        val normalizedNet = if (rawNet == "splithttp") "xhttp" else rawNet
+        val net = normalizedNet.takeIf { it in ALLOWED_XRAY_NETWORKS } ?: "tcp"
         val cleanPath = server.path.trim().ifBlank {
-            if (net == "grpc") "vmess-grpc" else "/vmess"
+            when {
+                proto == "VMESS" && net == "grpc" -> "vmess-grpc"
+                proto == "VMESS" -> "/vmess"
+                net == "grpc" -> "grpc"
+                else -> "/"
+            }
         }
 
         val inboundsList = buildList {
@@ -358,16 +368,34 @@ object XrayConfigBuilder {
                     """
                     {
                       "type": "field",
+                      "ip": ["127.0.0.0/8", "::1/128"],
+                      "outboundTag": "blackhole"
+                    }
+                    """.trimIndent()
+                )
+                add(
+                    """
+                    {
+                      "type": "field",
                       "ip": [
                         "10.0.0.0/8",
                         "172.16.0.0/12",
                         "192.168.0.0/16",
-                        "127.0.0.0/8",
                         "169.254.0.0/16",
                         "fc00::/7",
                         "fe80::/10"
                       ],
                       "outboundTag": "direct"
+                    }
+                    """.trimIndent()
+                )
+            } else {
+                add(
+                    """
+                    {
+                      "type": "field",
+                      "ip": ["127.0.0.0/8", "::1/128"],
+                      "outboundTag": "blackhole"
                     }
                     """.trimIndent()
                 )
@@ -471,19 +499,26 @@ object XrayConfigBuilder {
                   ]
                 }
             """.trimIndent()
-            "WIREGUARD" -> """
+            "WIREGUARD" -> {
+                val wgHost = if (server.host.contains(":") && !server.host.startsWith("[")) {
+                    "[${server.host}]"
+                } else {
+                    server.host
+                }
+                """
                 {
                   "secretKey": "${esc(server.wgPrivateKey)}",
                   "address": ["${esc(server.wgAddress.ifBlank { "10.66.66.2/32" })}"],
                   "peers": [
                     {
                       "publicKey": "${esc(server.wgPublicKey)}",
-                      "endpoint": "${esc(server.host)}:${server.port}"
+                      "endpoint": "${esc(wgHost)}:${server.port}"
                     }
                   ],
                   "mtu": 1420
                 }
-            """.trimIndent()
+                """.trimIndent()
+            }
             else -> """
                 {
                   "vnext": [
@@ -600,13 +635,13 @@ object XrayConfigBuilder {
         } else {
             """,
                   "streamSettings": {
-                    "network": "$net"
+                    "network": "${esc(net)}"
                     $tlsBlock
                     $transportBlock$sockoptBlock
                   }"""
         }
 
-        val muxSection = if (server.muxEnabled && xrayProto in listOf("vmess", "vless", "trojan")) {
+        val muxSection = if (server.muxEnabled && xrayProto in listOf("vmess", "vless", "trojan") && server.flow.isBlank()) {
             """,
                   "mux": {
                     "enabled": true,
@@ -650,9 +685,24 @@ object XrayConfigBuilder {
             )
         }
 
-        val existingInbounds = ((root["inbounds"] as? List<Any?>) ?: emptyList()).toMutableList()
+        val rawInbounds = (root["inbounds"] as? List<Any?>) ?: emptyList()
+        val existingInbounds = rawInbounds.mapNotNull { item ->
+            val map = item as? Map<*, *> ?: return@mapNotNull null
+            val inbProto = (map["protocol"] as? String)?.trim()?.lowercase(Locale.US).orEmpty()
+            if (inbProto == "dokodemo-door") return@mapNotNull null
+            if (enableTunInbound && inbProto == "tun") return@mapNotNull null
+            val copy = LinkedHashMap<String, Any?>()
+            map.forEach { (k, v) -> if (k != null) copy[k.toString()] = v }
+            if (inbProto != "tun") {
+                val listen = (copy["listen"] as? String)?.trim().orEmpty()
+                if (listen != "127.0.0.1" && listen != "::1") {
+                    copy["listen"] = "127.0.0.1"
+                }
+            }
+            copy
+        }.toMutableList<Any?>()
         val existingTags = existingInbounds.mapNotNull { (it as? Map<*, *>)?.get("tag") as? String }.toSet()
-        if (enableTunInbound && "tun-in" !in existingTags) {
+        if (enableTunInbound) {
             existingInbounds.add(
                 0,
                 mapOf(
@@ -696,20 +746,26 @@ object XrayConfigBuilder {
         }
         root["outbounds"] = existingOutbounds
 
-        if (firewallBlockedDomains.isNotEmpty() || firewallBlockedIps.isNotEmpty()) {
-            val routing = LinkedHashMap<String, Any?>(
-                (root["routing"] as? Map<String, Any?>) ?: mapOf("domainStrategy" to "AsIs")
+        val routing = LinkedHashMap<String, Any?>(
+            (root["routing"] as? Map<String, Any?>) ?: mapOf("domainStrategy" to "AsIs")
+        )
+        val rules = ((routing["rules"] as? List<Any?>) ?: emptyList()).toMutableList()
+        rules.add(
+            0,
+            mapOf(
+                "type" to "field",
+                "ip" to listOf("127.0.0.0/8", "::1/128"),
+                "outboundTag" to "blackhole"
             )
-            val rules = ((routing["rules"] as? List<Any?>) ?: emptyList()).toMutableList()
-            if (firewallBlockedIps.isNotEmpty()) {
-                rules.add(0, mapOf("type" to "field", "ip" to firewallBlockedIps, "outboundTag" to "blackhole"))
-            }
-            if (firewallBlockedDomains.isNotEmpty()) {
-                rules.add(0, mapOf("type" to "field", "domain" to firewallBlockedDomains, "outboundTag" to "blackhole"))
-            }
-            routing["rules"] = rules
-            root["routing"] = routing
+        )
+        if (firewallBlockedIps.isNotEmpty()) {
+            rules.add(0, mapOf("type" to "field", "ip" to firewallBlockedIps, "outboundTag" to "blackhole"))
         }
+        if (firewallBlockedDomains.isNotEmpty()) {
+            rules.add(0, mapOf("type" to "field", "domain" to firewallBlockedDomains, "outboundTag" to "blackhole"))
+        }
+        routing["rules"] = rules
+        root["routing"] = routing
 
         return serializeJsonValue(root)
     }

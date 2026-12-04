@@ -22,6 +22,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -31,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,32 +81,36 @@ fun LogsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
     var selectedFilter by remember { mutableStateOf("TODO") }
 
-    val filteredLogs = remember(logs.size, selectedFilter) {
-        if (selectedFilter == "TODO") {
-            logs.toList()
-        } else {
-            logs.filter { line ->
-                when (selectedFilter) {
-                    "VPN" -> line.contains("VPN", true) ||
-                        line.contains("TUN", true) ||
-                        line.contains("Handshake", true) ||
-                        line.contains("Auto-Reconexión", true) ||
-                        line.contains("SISTEMA", true)
-                    "XRAY" -> line.contains("Xray", true)
-                    "SSH" -> line.contains("SSH", true) || line.contains("SlowDNS", true)
-                    "FIREWALL" -> line.contains("Firewall", true) || line.contains("AdBlock", true)
-                    "PCAP" -> line.contains("PCAP", true) || line.contains("TapBridge", true)
-                    else -> true
+    val filteredLogs by remember(selectedFilter) {
+        derivedStateOf {
+            if (selectedFilter == "TODO") {
+                logs.toList()
+            } else {
+                logs.filter { line ->
+                    when (selectedFilter) {
+                        "VPN" -> line.contains("VPN", true) ||
+                            line.contains("TUN", true) ||
+                            line.contains("Handshake", true) ||
+                            line.contains("Auto-Reconexión", true) ||
+                            line.contains("SISTEMA", true)
+                        "XRAY" -> line.contains("Xray", true)
+                        "SSH" -> line.contains("SSH", true) || line.contains("SlowDNS", true)
+                        "FIREWALL" -> line.contains("Firewall", true) || line.contains("AdBlock", true)
+                        "PCAP" -> line.contains("PCAP", true) || line.contains("TapBridge", true)
+                        else -> true
+                    }
                 }
             }
         }
     }
 
-    LaunchedEffect(filteredLogs.size) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+    LaunchedEffect(filteredLogs.size, filteredLogs.lastOrNull()) {
+        if (filteredLogs.isNotEmpty()) {
+            listState.animateScrollToItem(filteredLogs.lastIndex)
+        }
     }
 
     Column(
@@ -152,21 +160,20 @@ fun LogsScreen(
             cornerRadius = 22.dp,
             contentPadding = PaddingValues(14.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (filteredLogs.isEmpty()) {
-                    Text(
-                        text = "[SISTEMA] Sin registros para el filtro '$selectedFilter'.",
-                        color = AeroTextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                } else {
-                    filteredLogs.forEach { line ->
+            if (filteredLogs.isEmpty()) {
+                Text(
+                    text = "[SISTEMA] Sin registros para el filtro '$selectedFilter'.",
+                    color = AeroTextSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    itemsIndexed(filteredLogs, key = { idx, line -> "${idx}_${line.hashCode()}" }) { _, line ->
                         Text(
                             text = line,
                             color = when {
@@ -425,6 +432,8 @@ private fun AeroNetworkToolDialog(
     val proxyPortLive by NetworkTools.AeroWifiProxyServer.activePort.collectAsState()
     val proxyClients by NetworkTools.AeroWifiProxyServer.connectedClients.collectAsState()
     val proxyBindIps by NetworkTools.AeroWifiProxyServer.bindAddresses.collectAsState()
+    val proxyAuthUser by NetworkTools.AeroWifiProxyServer.sessionUser.collectAsState()
+    val proxyAuthPass by NetworkTools.AeroWifiProxyServer.sessionPass.collectAsState()
     val vpnStatus by AeroVpnService.vpnState.collectAsState()
 
     var outputLines by remember(tool.id) {
@@ -638,6 +647,9 @@ private fun AeroNetworkToolDialog(
                         Text(
                             text = buildString {
                                 append(if (proxyRunning) "Proxy ACTIVO :$proxyPortLive • Clientes: $proxyClients" else "Hotshare detenido")
+                                if (proxyRunning && proxyAuthPass.isNotBlank()) {
+                                    append("\nAuth Basic → Usuario: $proxyAuthUser • Clave: $proxyAuthPass")
+                                }
                                 append("\n")
                                 append(
                                     if (vpnLinked) "✓ Enlazado al TÚNEL VPN activo (127.0.0.1:${AeroVpnService.activeLocalHttpProxyPort})"
@@ -670,7 +682,7 @@ private fun AeroNetworkToolDialog(
                         isGreen = false,
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                            val clip = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                             if (clip.startsWith("http://", true) || clip.startsWith("https://", true)) {
                                 inputText = clip
                             } else {

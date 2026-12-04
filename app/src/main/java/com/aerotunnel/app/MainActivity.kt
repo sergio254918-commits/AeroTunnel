@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -169,6 +170,10 @@ fun AeroTunnelApp() {
     val trafficSummary by AeroTrafficRepository.summary.collectAsState()
     val pcapOverIpRunning by AeroPcapOverIpServer.isRunning.collectAsState()
     val pcapOverIpClients by AeroPcapOverIpServer.connectedClients.collectAsState()
+
+    BackHandler(enabled = activeSubScreen != SubScreen.NONE) {
+        activeSubScreen = SubScreen.NONE
+    }
 
     fun currentProfile(embeddedSrv: AeroServer? = null): AeroProfile = AeroProfile(
         serverIndex = serverIndex,
@@ -396,6 +401,7 @@ fun AeroTunnelApp() {
             putExtra(AeroVpnService.EXTRA_RECORD_PCAP, recordPcap)
             putExtra(AeroVpnService.EXTRA_PCAP_OVER_IP_ENABLED, pcapOverIpEnabled)
             putExtra(AeroVpnService.EXTRA_PCAP_OVER_IP_PORT, pcapOverIpPort)
+            putExtra(AeroVpnService.EXTRA_MASK_SENSITIVE_LOGS, isLocked || lockServer || lockProxy || lockSni)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
@@ -469,6 +475,11 @@ fun AeroTunnelApp() {
             reconnectIfActive("nodos importados")
         }
         addLog("[Nodos] ${newList.size} nodo(s) guardados en catálogo local [OK]")
+        val insecureCount = newList.count { it.allowInsecure }
+        if (insecureCount > 0) {
+            addLog("[Seguridad] Advertencia: $insecureCount nodo(s) importado(s) tienen allowInsecure=true (TLS sin validar).")
+            Toast.makeText(context, "Aviso: $insecureCount nodo(s) con TLS sin validación (allowInsecure)", Toast.LENGTH_LONG).show()
+        }
     }
 
     fun applyImportedProfile(imported: AeroProfile, sourceLabel: String) {
@@ -534,13 +545,16 @@ fun AeroTunnelApp() {
         if (imported.authorNote.isNotBlank()) {
             addLog("[Nota del autor] ${imported.authorNote}")
         }
+        if (emb?.allowInsecure == true) {
+            addLog("[Seguridad] Advertencia: el nodo del perfil tiene allowInsecure=true (TLS sin validar).")
+        }
         Toast.makeText(context, "Perfil .arg importado con éxito", Toast.LENGTH_SHORT).show()
         reconnectIfActive("perfil .arg importado")
     }
 
     fun openPayloadEditor() {
         if (isLocked || lockPayload) {
-            Toast.makeText(context, "Payload bloqueado por el autor (desactívalo en Ajustes)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Payload bloqueado por el autor (importa otro perfil o restablece en Ajustes → Perfiles .ARG)", Toast.LENGTH_SHORT).show()
         } else {
             activeSubScreen = SubScreen.PAYLOAD_GENERATOR
         }
@@ -573,6 +587,9 @@ fun AeroTunnelApp() {
         }
         AeroFirewallEngine.configure(true, enableAdBlocklist, next)
         addLog("[Firewall] Regla agregada: ${type.name} -> $clean [OK]")
+        if ((vpnStatus.isConnected || vpnStatus.isConnecting) && !vpnStatus.tapBridgeActive) {
+            reconnectIfActive("nueva regla Firewall")
+        }
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -825,7 +842,8 @@ fun AeroTunnelApp() {
                                             val nextSrv = servers[serverIndex]
                                             syncEcosystemForServer(nextSrv)
                                             persistProfile()
-                                            addLog("Servidor seleccionado: ${nextSrv.name} (${nextSrv.host}:${nextSrv.port}) [OK]")
+                                            val srvLabel = if (isLocked || lockServer) "🔒 Nodo Protegido" else "${nextSrv.name} (${nextSrv.host}:${nextSrv.port})"
+                                            addLog("Servidor seleccionado: $srvLabel [OK]")
                                             reconnectIfActive("cambio de servidor")
                                         }
                                     },
@@ -908,7 +926,9 @@ fun AeroTunnelApp() {
                                         remoteProxyPass = pPass
                                         sniHost = newSni
                                         persistProfile()
-                                        addLog("[Proxy/SNI] Actualizado ($pHost:$pPort • SNI=$newSni) [OK]")
+                                        val proxySummary = if (isLocked || lockProxy) "🔒" else "$pHost:$pPort"
+                                        val sniSummary = if (isLocked || lockSni) "🔒" else newSni
+                                        addLog("[Proxy/SNI] Actualizado ($proxySummary • SNI=$sniSummary) [OK]")
                                         Toast.makeText(context, "Proxy/SNI aplicado", Toast.LENGTH_SHORT).show()
                                         reconnectIfActive("Proxy/SNI")
                                     },
@@ -1054,20 +1074,29 @@ fun AeroTunnelApp() {
                                         addLog(line)
                                     },
                                     onApplyCleanIp = { cleanIp ->
+                                        val currentSrv = servers.getOrNull(serverIndex)
                                         val existingIdx = servers.indexOfFirst { it.host == cleanIp }
-                                        if (existingIdx >= 0) {
+                                        if (existingIdx >= 0 && (currentSrv == null || currentSrv.protocol.equals("DIRECT", ignoreCase = true))) {
                                             serverIndex = existingIdx
                                         } else {
-                                            val cleanNode = AeroServer(
-                                                id = "custom_ip_${System.currentTimeMillis()}",
-                                                name = "IP Limpia • $cleanIp",
-                                                host = cleanIp,
-                                                port = 443,
-                                                recommendedMethod = selectedTunnelMethod,
-                                                flagTopHex = 0xFF00F0FF,
-                                                flagMidHex = 0xFFFFFFFF,
-                                                flagBotHex = 0xFF089E45
-                                            )
+                                            val cleanNode = if (currentSrv != null && !currentSrv.protocol.equals("DIRECT", ignoreCase = true)) {
+                                                currentSrv.copy(
+                                                    id = "custom_ip_${System.currentTimeMillis()}",
+                                                    name = "${currentSrv.name} • $cleanIp",
+                                                    host = cleanIp
+                                                )
+                                            } else {
+                                                AeroServer(
+                                                    id = "custom_ip_${System.currentTimeMillis()}",
+                                                    name = "IP Limpia • $cleanIp",
+                                                    host = cleanIp,
+                                                    port = 443,
+                                                    recommendedMethod = selectedTunnelMethod,
+                                                    flagTopHex = 0xFF00F0FF,
+                                                    flagMidHex = 0xFFFFFFFF,
+                                                    flagBotHex = 0xFF089E45
+                                                )
+                                            }
                                             val updatedCustom = customServers + cleanNode
                                             customServers = updatedCustom
                                             prefs.saveCustomServers(updatedCustom)
@@ -1076,7 +1105,7 @@ fun AeroTunnelApp() {
                                                 .coerceAtLeast(0)
                                         }
                                         persistProfile()
-                                        addLog("[Cazador de IP] Servidor activo actualizado a $cleanIp:443 [OK]")
+                                        addLog("[Cazador de IP] Servidor activo actualizado a $cleanIp [OK]")
                                         reconnectIfActive("IP limpia $cleanIp")
                                     },
                                     onApplySniHost = { newSni ->
@@ -1090,8 +1119,9 @@ fun AeroTunnelApp() {
                                             "CONNECT [host_port] HTTP/1.1[crlf]\nHost: $newSni[crlf]\nConnection: Keep-Alive[crlf][crlf]"
                                         }
                                         persistProfile()
-                                        addLog("[Escáner SNI] SNI aplicado al payload: $newSni [OK]")
-                                        reconnectIfActive("SNI $newSni")
+                                        val sniLog = if (isLocked || lockSni) "🔒" else newSni
+                                        addLog("[Escáner SNI] SNI aplicado al payload: $sniLog [OK]")
+                                        reconnectIfActive("SNI $sniLog")
                                     },
                                     onApplyDns = { primary, secondary ->
                                         dnsPrimary = primary
@@ -1256,6 +1286,40 @@ fun AeroTunnelApp() {
                                     onImportArgFile = {
                                         importArgFileLauncher.launch(arrayOf("*/*"))
                                     },
+                                    onResetLockedProfile = {
+                                        if (vpnStatus.isConnected || vpnStatus.isConnecting) {
+                                            stopVpnService()
+                                        }
+                                        val currentLockedServerId = if (isLocked || lockServer) servers.getOrNull(serverIndex)?.id else null
+                                        if (currentLockedServerId != null && currentLockedServerId in customServerIds) {
+                                            val cleaned = customServers.filterNot { it.id == currentLockedServerId }
+                                            customServers = cleaned
+                                            prefs.saveCustomServers(cleaned)
+                                            serverIndex = 0
+                                        }
+                                        prefs.resetProfileToDefaults()
+                                        isLocked = false
+                                        lockPayload = false
+                                        lockServer = false
+                                        lockProxy = false
+                                        lockSni = false
+                                        expiryDate = ""
+                                        authorNote = ""
+                                        payloadText = "CONNECT [host_port] HTTP/1.1[crlf]\nHost: cdn.aerotunnel.net[crlf]\nConnection: Keep-Alive[crlf][crlf]"
+                                        remoteProxyHost = ""
+                                        remoteProxyPort = 8080
+                                        remoteProxyUser = ""
+                                        remoteProxyPass = ""
+                                        sniHost = "cdn.aerotunnel.net"
+                                        persistProfile()
+                                        addLog("[Perfil .arg] Perfil bloqueado restablecido a valores por defecto [OK]")
+                                        Toast.makeText(context, "Perfil restablecido y desbloqueado", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onClearKnownSshHosts = {
+                                        prefs.clearAll()
+                                        addLog("[SSH TOFU] Huellas de servidores conocidas borradas [OK]")
+                                        Toast.makeText(context, "Huellas SSH borradas", Toast.LENGTH_SHORT).show()
+                                    },
                                     onOpenEcosystems = {
                                         activeSubScreen = SubScreen.ECOSYSTEMS
                                     },
@@ -1291,8 +1355,9 @@ fun AeroTunnelApp() {
                     syncEcosystemForServer(chosen)
                     persistProfile()
                     showServerSelector = false
-                    addLog("Servidor seleccionado: ${chosen.name} [${chosen.protocol}] (${chosen.host}:${chosen.port}) [OK]")
-                    reconnectIfActive("servidor ${chosen.name}")
+                    val chosenLog = if (isLocked || lockServer) "🔒 Nodo Protegido" else "${chosen.name} [${chosen.protocol}] (${chosen.host}:${chosen.port})"
+                    addLog("Servidor seleccionado: $chosenLog [OK]")
+                    reconnectIfActive("servidor ${if (isLocked || lockServer) "protegido" else chosen.name}")
                 }
             },
             onAddCustomServer = { newSrv ->
@@ -1305,6 +1370,10 @@ fun AeroTunnelApp() {
                 persistProfile()
                 showServerSelector = false
                 addLog("[Nodos] Nodo ${newSrv.protocol} agregado en almacenamiento local: ${newSrv.name} (${newSrv.host}:${newSrv.port}) [OK]")
+                if (newSrv.allowInsecure) {
+                    addLog("[Seguridad] Advertencia: ${newSrv.name} tiene allowInsecure=true (TLS sin validar).")
+                    Toast.makeText(context, "Aviso: nodo con TLS sin validación (allowInsecure)", Toast.LENGTH_LONG).show()
+                }
                 reconnectIfActive("nuevo nodo ${newSrv.name}")
             },
             onImportMultipleServers = { importedBatch ->

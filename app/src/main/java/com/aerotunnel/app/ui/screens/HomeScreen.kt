@@ -55,6 +55,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -582,6 +584,7 @@ fun HomeScreen(
                                     value = proxyPassInput,
                                     onValueChange = { proxyPassInput = it },
                                     placeholder = "Proxy Pass (opc.)",
+                                    isSecret = true,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -881,7 +884,13 @@ fun AeroServerSelectorDialog(
                                 isGreen = true,
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val clipText = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
+                                    val clipText = cm.primaryClip
+                                        ?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)
+                                        ?.coerceToText(context)
+                                        ?.toString()
+                                        .orEmpty()
+                                        .trim()
                                     if (clipText.isBlank()) {
                                         Toast.makeText(context, "El portapapeles está vacío", Toast.LENGTH_SHORT).show()
                                     } else {
@@ -1022,7 +1031,12 @@ fun AeroServerSelectorDialog(
                                     .border(1.dp, AeroCyanEnd, RoundedCornerShape(50))
                                     .clickable {
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                        val clipText = clipboard.primaryClip
+                                            ?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)
+                                            ?.coerceToText(context)
+                                            ?.toString()
+                                            .orEmpty()
                                         val multi = AeroServerParser.parseMultiple(clipText)
                                         if (multi.size > 1) {
                                             onImportMultipleServers(multi)
@@ -1056,7 +1070,7 @@ fun AeroServerSelectorDialog(
                                 "VMESS", "VLESS", "TROJAN",
                                 "HYSTERIA2",
                                 "SHADOWSOCKS", "WIREGUARD",
-                                "SSH_STUNNEL", "SSH_WS", "SSH_SLOWDNS", "SSH_UDP",
+                                "SSH_STUNNEL", "SSH_WS", "SSH_UDP",
                                 "NOOBZVPN", "SSH", "XRAY_JSON", "DIRECT"
                             ).forEach { proto ->
                                 val selected = newProtocol == proto
@@ -1135,6 +1149,7 @@ fun AeroServerSelectorDialog(
                                     value = newPass,
                                     onValueChange = { newPass = it },
                                     placeholder = "Contraseña",
+                                    isSecret = true,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -1204,19 +1219,15 @@ fun AeroServerSelectorDialog(
                                     value = newRemoteProxyPass,
                                     onValueChange = { newRemoteProxyPass = it },
                                     placeholder = "Proxy Pass (opc.)",
+                                    isSecret = true,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AeroDialogField(
-                                    value = newUdpgwPort,
-                                    onValueChange = { newUdpgwPort = it.filter { c -> c.isDigit() } },
-                                    placeholder = "UDPGW (7300)",
-                                    modifier = Modifier.weight(1f)
-                                )
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(50))
@@ -1236,7 +1247,8 @@ fun AeroServerSelectorDialog(
                             AeroDialogField(
                                 value = newSshPrivateKey,
                                 onValueChange = { newSshPrivateKey = it },
-                                placeholder = "Llave Privada PEM (opcional)"
+                                placeholder = "Llave Privada PEM (opcional)",
+                                isSecret = true
                             )
                         } else if (newProtocol == "XRAY_JSON") {
                             Box(
@@ -1274,7 +1286,8 @@ fun AeroServerSelectorDialog(
                             AeroDialogField(
                                 value = newPass,
                                 onValueChange = { newPass = it },
-                                placeholder = "Password Trojan"
+                                placeholder = "Password Trojan",
+                                isSecret = true
                             )
                         } else if (newProtocol == "SHADOWSOCKS") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1288,6 +1301,7 @@ fun AeroServerSelectorDialog(
                                     value = newPass,
                                     onValueChange = { newPass = it },
                                     placeholder = "Password",
+                                    isSecret = true,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -1295,7 +1309,8 @@ fun AeroServerSelectorDialog(
                             AeroDialogField(
                                 value = newWgPriv,
                                 onValueChange = { newWgPriv = it },
-                                placeholder = "PrivateKey (Base64)"
+                                placeholder = "PrivateKey (Base64)",
+                                isSecret = true
                             )
                             AeroDialogField(
                                 value = newWgPub,
@@ -1431,22 +1446,15 @@ fun AeroServerSelectorDialog(
                             AeroDialogField(
                                 value = newPass,
                                 onValueChange = { newPass = it },
-                                placeholder = "Auth / Password Hysteria"
+                                placeholder = "Auth / Password Hysteria",
+                                isSecret = true
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                AeroDialogField(
-                                    value = newObfsPwd,
-                                    onValueChange = { newObfsPwd = it },
-                                    placeholder = "Obfs Salamander/Param (opc.)",
-                                    modifier = Modifier.weight(1f)
-                                )
-                                AeroDialogField(
-                                    value = newPortHopping,
-                                    onValueChange = { newPortHopping = it },
-                                    placeholder = "mport (20000-50000)",
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
+                            AeroDialogField(
+                                value = newObfsPwd,
+                                onValueChange = { newObfsPwd = it },
+                                placeholder = "Obfs Salamander/Param (opc.)",
+                                isSecret = true
+                            )
                         }
 
                         Row(
@@ -1640,8 +1648,10 @@ private fun AeroDialogField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSecret: Boolean = false
 ) {
+    var reveal by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1652,28 +1662,46 @@ private fun AeroDialogField(
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.CenterStart
     ) {
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            cursorBrush = SolidColor(AeroCyanEnd),
-            textStyle = TextStyle(
-                color = AeroTextPrimary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            ),
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            decorationBox = { inner ->
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        color = AeroTextSecondary,
-                        fontSize = 11.5.sp
-                    )
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                visualTransformation = if (isSecret && !reveal) PasswordVisualTransformation() else VisualTransformation.None,
+                cursorBrush = SolidColor(AeroCyanEnd),
+                textStyle = TextStyle(
+                    color = AeroTextPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                ),
+                modifier = Modifier.weight(1f),
+                decorationBox = { inner ->
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            color = AeroTextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    inner()
                 }
-                inner()
+            )
+            if (isSecret) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (reveal) "🙈" else "👁",
+                    color = AeroCyanEnd,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { reveal = !reveal }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
             }
-        )
+        }
     }
 }
 

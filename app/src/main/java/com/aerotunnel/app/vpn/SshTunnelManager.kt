@@ -2,9 +2,12 @@ package com.aerotunnel.app.vpn
 
 import com.aerotunnel.app.network.NetworkTools
 import com.jcraft.jsch.ChannelDirectTCPIP
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
+import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,11 +25,66 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+
+interface SshHostKeyStore {
+    fun getFingerprint(hostKeyId: String): String?
+    fun saveFingerprint(hostKeyId: String, sha256Fingerprint: String)
+    fun clearAll()
+}
+
+internal class InMemorySshHostKeyStore : SshHostKeyStore {
+    private val keys = ConcurrentHashMap<String, String>()
+    override fun getFingerprint(hostKeyId: String): String? = keys[hostKeyId]
+    override fun saveFingerprint(hostKeyId: String, sha256Fingerprint: String) {
+        keys[hostKeyId] = sha256Fingerprint
+    }
+    override fun clearAll() {
+        keys.clear()
+    }
+}
+
+internal class TofuHostKeyRepository(
+    private val expectedHostPort: String,
+    private val store: SshHostKeyStore,
+    private val onLog: (String) -> Unit,
+    private val maskHostInLogs: Boolean = false
+) : HostKeyRepository {
+
+    override fun check(host: String?, key: ByteArray?): Int {
+        if (key == null || key.isEmpty()) return HostKeyRepository.NOT_INCLUDED
+        val digest = MessageDigest.getInstance("SHA-256").digest(key)
+        val fp = Base64.getEncoder().encodeToString(digest)
+        val saved = store.getFingerprint(expectedHostPort)
+        val displayTarget = if (maskHostInLogs) "🔒 [Protegido]" else expectedHostPort
+        return when {
+            saved == null -> {
+                store.saveFingerprint(expectedHostPort, fp)
+                onLog("[SSH] Huella del servidor registrada (TOFU) [$displayTarget]: SHA256:$fp")
+                HostKeyRepository.OK
+            }
+            saved == fp -> HostKeyRepository.OK
+            else -> {
+                onLog("✗ [SSH] ALERTA MITM: la huella del host $displayTarget cambió. Conexión rechazada.")
+                HostKeyRepository.CHANGED
+            }
+        }
+    }
+
+    override fun add(hostkey: HostKey?, ui: UserInfo?) {}
+    override fun remove(host: String?, type: String?) {}
+    override fun remove(host: String?, type: String?, key: ByteArray?) {}
+    override fun getKnownHostsRepositoryID(): String = "AeroTunnel-TOFU"
+    override fun getHostKey(): Array<HostKey> = emptyArray()
+    override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+}
 
 class SshTunnelManager {
 
@@ -65,9 +123,13 @@ class SshTunnelManager {
         remoteProxyPass: String = "",
         privateKeyPem: String = "",
         enableCompression: Boolean = false,
-        keepAliveSec: Int = 15
+        keepAliveSec: Int = 15,
+        hostKeyStore: SshHostKeyStore? = null,
+        maskHostInLogs: Boolean = false
     ): Boolean {
         disconnect()
+        val displayEndpoint = if (maskHostInLogs) "🔒 [Protegido]" else "$host:$port"
+        val displayUser = if (maskHostInLogs) "***" else username
 
         val effectiveMode = when (connectionMode.uppercase(Locale.US)) {
             "SSH_DIRECT", "SSH_PAYLOAD", "SSH_PROXY_PAYLOAD", "SSH_SSL", "SSH_SSL_PAYLOAD" ->
@@ -82,6 +144,13 @@ class SshTunnelManager {
 
         return try {
             val jsch = JSch()
+            val effectiveStore = hostKeyStore ?: InMemorySshHostKeyStore()
+            jsch.hostKeyRepository = TofuHostKeyRepository(
+                expectedHostPort = "$host:$port",
+                store = effectiveStore,
+                onLog = onLog,
+                maskHostInLogs = maskHostInLogs
+            )
             if (privateKeyPem.isNotBlank()) {
                 runCatching {
                     jsch.addIdentity(
@@ -100,7 +169,7 @@ class SshTunnelManager {
                 if (password.isNotEmpty()) {
                     setPassword(password)
                 }
-                setConfig("StrictHostKeyChecking", "no")
+                setConfig("StrictHostKeyChecking", "yes")
                 setConfig(
                     "PreferredAuthentications",
                     if (privateKeyPem.isNotBlank()) "publickey,password,keyboard-interactive"
@@ -142,7 +211,8 @@ class SshTunnelManager {
                                 "SSH_SSL" -> {
                                     val targetSni = sniHost.trim().ifBlank { h }
                                     val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
-                                    onLog("[SSH+SSL] TLS ${ssl.session.protocol} conectado (SNI: $targetSni)")
+                                    val sniLabel = if (maskHostInLogs) "🔒" else targetSni
+                                    onLog("[SSH+SSL] TLS ${ssl.session.protocol} conectado (SNI: $sniLabel)")
                                     ssl
                                 }
                                 "SSH_PAYLOAD", "SSH_PROXY_PAYLOAD" -> {
@@ -161,10 +231,8 @@ class SshTunnelManager {
                                     val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
                                     if (firstLine.isNotBlank()) {
                                         onLog("[$effectiveMode] Respuesta: $firstLine")
-                                        if (firstLine.startsWith("HTTP/", ignoreCase = true) &&
-                                            !firstLine.contains(" 200") &&
-                                            !firstLine.contains(" 101")
-                                        ) {
+                                        val okStatus = HTTP_SUCCESS_STATUS_REGEX.containsMatchIn(firstLine)
+                                        if (firstLine.startsWith("HTTP/", ignoreCase = true) && !okStatus) {
                                             throw IOException("Proxy/Payload rechazado: $firstLine")
                                         }
                                     }
@@ -173,7 +241,8 @@ class SshTunnelManager {
                                 "SSH_SSL_PAYLOAD" -> {
                                     val targetSni = sniHost.trim().ifBlank { tcpTargetHost }
                                     val ssl = upgradeToTls(raw, targetSni, tcpTargetPort)
-                                    onLog("[SSH+SSL+Payload] TLS ${ssl.session.protocol} (SNI: $targetSni)")
+                                    val sniLabel = if (maskHostInLogs) "🔒" else targetSni
+                                    onLog("[SSH+SSL+Payload] TLS ${ssl.session.protocol} (SNI: $sniLabel)")
                                     try {
                                         val chunks = NetworkTools.expandPayload(
                                             rawPayload = rawPayload,
@@ -190,10 +259,8 @@ class SshTunnelManager {
                                         val firstLine = statusBlock.lineSequence().firstOrNull()?.take(72).orEmpty()
                                         if (firstLine.isNotBlank()) {
                                             onLog("[SSH+SSL+Payload] Respuesta: $firstLine")
-                                            if (firstLine.startsWith("HTTP/", ignoreCase = true) &&
-                                                !firstLine.contains(" 200") &&
-                                                !firstLine.contains(" 101")
-                                            ) {
+                                            val okStatus = HTTP_SUCCESS_STATUS_REGEX.containsMatchIn(firstLine)
+                                            if (firstLine.startsWith("HTTP/", ignoreCase = true) && !okStatus) {
                                                 throw IOException("Proxy/SSL Payload rechazado: $firstLine")
                                             }
                                         }
@@ -217,7 +284,7 @@ class SshTunnelManager {
             }
             s.connect(12_000)
             session = s
-            onLog("[SSH] Sesión autenticada ($effectiveMode) como $username@$host:$port [OK]")
+            onLog("[SSH] Sesión autenticada ($effectiveMode) como $displayUser@$displayEndpoint [OK]")
             true
         } catch (e: Exception) {
             onLog("[SSH] Error de autenticación/túnel ($effectiveMode): ${e.message ?: "Conexión rechazada"}")
@@ -415,16 +482,18 @@ class SshTunnelManager {
         val cleanSni = targetSni.substringBefore(';').trim()
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val ssl = sslFactory.createSocket(raw, cleanSni.ifBlank { "localhost" }, port, true) as SSLSocket
+        val params = ssl.sslParameters
         if (isValidSniHostname(cleanSni)) {
-            runCatching {
-                val params = ssl.sslParameters
-                params.serverNames = listOf(SNIHostName(cleanSni))
-                params.endpointIdentificationAlgorithm = "HTTPS"
-                ssl.sslParameters = params
-            }
+            params.serverNames = listOf(SNIHostName(cleanSni))
         }
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        ssl.sslParameters = params
         ssl.startHandshake()
         return ssl
+    }
+
+    companion object {
+        private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
     }
 
     private fun isValidSniHostname(host: String): Boolean {

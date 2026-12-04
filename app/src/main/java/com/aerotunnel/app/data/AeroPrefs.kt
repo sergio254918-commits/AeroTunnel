@@ -1,6 +1,7 @@
 package com.aerotunnel.app.data
 
 import android.content.Context
+import com.aerotunnel.app.vpn.SshHostKeyStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -419,6 +420,11 @@ data class AeroProfile(
 
 internal class PureJsonParser(private val src: String) {
     private var pos = 0
+    private var depth = 0
+
+    companion object {
+        private const val MAX_JSON_DEPTH = 64
+    }
 
     fun parseRootObject(): Map<String, Any?>? {
         skipWhitespace()
@@ -444,58 +450,70 @@ internal class PureJsonParser(private val src: String) {
 
     private fun parseObject(): Map<String, Any?>? {
         if (src[pos] != '{') return null
-        pos++
-        val map = LinkedHashMap<String, Any?>()
-        skipWhitespace()
-        if (pos < src.length && src[pos] == '}') {
+        depth++
+        if (depth > MAX_JSON_DEPTH) error("JSON nesting too deep")
+        try {
             pos++
-            return map
-        }
-        while (pos < src.length) {
+            val map = LinkedHashMap<String, Any?>()
             skipWhitespace()
-            if (pos >= src.length || src[pos] != '"') return null
-            val key = parseString()
-            skipWhitespace()
-            if (pos >= src.length || src[pos] != ':') return null
-            pos++
-            val value = parseValue()
-            map[key] = value
-            skipWhitespace()
-            if (pos >= src.length) return null
-            when (src[pos]) {
-                ',' -> pos++
-                '}' -> {
-                    pos++
-                    return map
-                }
-                else -> return null
+            if (pos < src.length && src[pos] == '}') {
+                pos++
+                return map
             }
+            while (pos < src.length) {
+                skipWhitespace()
+                if (pos >= src.length || src[pos] != '"') return null
+                val key = parseString()
+                skipWhitespace()
+                if (pos >= src.length || src[pos] != ':') return null
+                pos++
+                val value = parseValue()
+                map[key] = value
+                skipWhitespace()
+                if (pos >= src.length) return null
+                when (src[pos]) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        } finally {
+            depth--
         }
-        return null
     }
 
     private fun parseArray(): List<Any?> {
-        pos++
-        val list = ArrayList<Any?>()
-        skipWhitespace()
-        if (pos < src.length && src[pos] == ']') {
+        depth++
+        if (depth > MAX_JSON_DEPTH) error("JSON nesting too deep")
+        try {
             pos++
-            return list
-        }
-        while (pos < src.length) {
-            list.add(parseValue())
+            val list = ArrayList<Any?>()
             skipWhitespace()
-            if (pos >= src.length) error("Unterminated array")
-            when (src[pos]) {
-                ',' -> pos++
-                ']' -> {
-                    pos++
-                    return list
-                }
-                else -> error("Expected ',' or ']' in array at $pos")
+            if (pos < src.length && src[pos] == ']') {
+                pos++
+                return list
             }
+            while (pos < src.length) {
+                list.add(parseValue())
+                skipWhitespace()
+                if (pos >= src.length) error("Unterminated array")
+                when (src[pos]) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> error("Expected ',' or ']' in array at $pos")
+                }
+            }
+            error("Unterminated array")
+        } finally {
+            depth--
         }
-        error("Unterminated array")
     }
 
     private fun parseString(): String {
@@ -575,8 +593,50 @@ internal class PureJsonParser(private val src: String) {
     }
 }
 
-class AeroPrefs(private val context: Context) {
+class AeroPrefs(private val context: Context) : SshHostKeyStore {
     private val prefs = context.getSharedPreferences("aerotunnel_prefs", Context.MODE_PRIVATE)
+
+    @Synchronized
+    override fun getFingerprint(hostKeyId: String): String? {
+        val raw = prefs.getString("ssh_known_hosts_json", null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            obj.optString(hostKeyId, "").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    @Synchronized
+    override fun saveFingerprint(hostKeyId: String, sha256Fingerprint: String) {
+        val obj = runCatching {
+            val raw = prefs.getString("ssh_known_hosts_json", null)
+            if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
+        }.getOrElse { JSONObject() }
+        obj.put(hostKeyId, sha256Fingerprint)
+        prefs.edit().putString("ssh_known_hosts_json", obj.toString()).apply()
+    }
+
+    @Synchronized
+    override fun clearAll() {
+        prefs.edit().remove("ssh_known_hosts_json").apply()
+    }
+
+    fun resetProfileToDefaults() {
+        prefs.edit()
+            .remove("is_locked")
+            .remove("lock_payload")
+            .remove("lock_server")
+            .remove("lock_proxy")
+            .remove("lock_sni")
+            .remove("expiry_date")
+            .remove("author_note")
+            .remove("payload")
+            .remove("remote_proxy_host")
+            .remove("remote_proxy_port")
+            .remove("remote_proxy_user")
+            .remove("remote_proxy_pass")
+            .remove("sni_host")
+            .apply()
+    }
 
     fun saveProfile(profile: AeroProfile) {
         val pkgArray = JSONArray().apply {
@@ -601,7 +661,7 @@ class AeroPrefs(private val context: Context) {
             .putString("remote_proxy_host", profile.remoteProxyHost)
             .putInt("remote_proxy_port", profile.remoteProxyPort)
             .putString("remote_proxy_user", profile.remoteProxyUser)
-            .putString("remote_proxy_pass", profile.remoteProxyPass)
+            .putString("remote_proxy_pass", AeroSecretStore.encrypt(profile.remoteProxyPass))
             .putBoolean("enable_payload", profile.enablePayload)
             .putBoolean("enable_ssl_sni", profile.enableSslSni)
             .putBoolean("enable_remote_proxy", profile.enableRemoteProxy)
@@ -663,7 +723,7 @@ class AeroPrefs(private val context: Context) {
             remoteProxyHost = prefs.getString("remote_proxy_host", "") ?: "",
             remoteProxyPort = prefs.getInt("remote_proxy_port", 8080).coerceIn(1, 65535),
             remoteProxyUser = prefs.getString("remote_proxy_user", "") ?: "",
-            remoteProxyPass = prefs.getString("remote_proxy_pass", "") ?: "",
+            remoteProxyPass = AeroSecretStore.decrypt(prefs.getString("remote_proxy_pass", "") ?: ""),
             enablePayload = prefs.getBoolean("enable_payload", true),
             enableSslSni = prefs.getBoolean("enable_ssl_sni", false),
             enableRemoteProxy = prefs.getBoolean("enable_remote_proxy", false),
@@ -703,8 +763,8 @@ class AeroPrefs(private val context: Context) {
                     put("flagBotHex", srv.flagBotHex)
                     put("protocol", srv.protocol)
                     put("username", srv.username)
-                    put("password", srv.password)
-                    put("uuid", srv.uuid)
+                    put("password", AeroSecretStore.encrypt(srv.password))
+                    put("uuid", AeroSecretStore.encrypt(srv.uuid))
                     put("alterId", srv.alterId)
                     put("security", srv.security)
                     put("network", srv.network)
@@ -713,7 +773,7 @@ class AeroPrefs(private val context: Context) {
                     put("tls", srv.tls)
                     put("sni", srv.sni)
                     put("allowInsecure", srv.allowInsecure)
-                    put("wgPrivateKey", srv.wgPrivateKey)
+                    put("wgPrivateKey", AeroSecretStore.encrypt(srv.wgPrivateKey))
                     put("wgPublicKey", srv.wgPublicKey)
                     put("wgAddress", srv.wgAddress)
                     put("nsDomain", srv.nsDomain)
@@ -724,7 +784,7 @@ class AeroPrefs(private val context: Context) {
                     put("realityFingerprint", srv.realityFingerprint)
                     put("flow", srv.flow)
                     put("obfsType", srv.obfsType)
-                    put("obfsPassword", srv.obfsPassword)
+                    put("obfsPassword", AeroSecretStore.encrypt(srv.obfsPassword))
                     put("portHopping", srv.portHopping)
                     put("upMbps", srv.upMbps)
                     put("downMbps", srv.downMbps)
@@ -732,15 +792,15 @@ class AeroPrefs(private val context: Context) {
                     put("remoteProxyHost", srv.remoteProxyHost)
                     put("remoteProxyPort", srv.remoteProxyPort)
                     put("remoteProxyUser", srv.remoteProxyUser)
-                    put("remoteProxyPass", srv.remoteProxyPass)
-                    put("sshPrivateKey", srv.sshPrivateKey)
+                    put("remoteProxyPass", AeroSecretStore.encrypt(srv.remoteProxyPass))
+                    put("sshPrivateKey", AeroSecretStore.encrypt(srv.sshPrivateKey))
                     put("sshCompression", srv.sshCompression)
                     put("udpgwPort", srv.udpgwPort)
                     put("httpHostHeader", srv.httpHostHeader)
                     put("realitySpiderX", srv.realitySpiderX)
                     put("muxEnabled", srv.muxEnabled)
                     put("muxConcurrency", srv.muxConcurrency)
-                    put("customXrayJson", srv.customXrayJson)
+                    put("customXrayJson", AeroSecretStore.encrypt(srv.customXrayJson))
                     put("slowDnsResolver", srv.slowDnsResolver)
                 }
             )
@@ -772,8 +832,8 @@ class AeroPrefs(private val context: Context) {
                             flagBotHex = obj.optLong("flagBotHex", 0xFF011C38),
                             protocol = obj.optString("protocol", "DIRECT"),
                             username = obj.optString("username", ""),
-                            password = obj.optString("password", ""),
-                            uuid = obj.optString("uuid", ""),
+                            password = AeroSecretStore.decrypt(obj.optString("password", "")),
+                            uuid = AeroSecretStore.decrypt(obj.optString("uuid", "")),
                             alterId = obj.optInt("alterId", 0),
                             security = obj.optString("security", "auto"),
                             network = obj.optString("network", "ws"),
@@ -782,7 +842,7 @@ class AeroPrefs(private val context: Context) {
                             tls = obj.optBoolean("tls", true),
                             sni = obj.optString("sni", ""),
                             allowInsecure = obj.optBoolean("allowInsecure", false),
-                            wgPrivateKey = obj.optString("wgPrivateKey", ""),
+                            wgPrivateKey = AeroSecretStore.decrypt(obj.optString("wgPrivateKey", "")),
                             wgPublicKey = obj.optString("wgPublicKey", ""),
                             wgAddress = obj.optString("wgAddress", "10.66.66.2/32"),
                             nsDomain = obj.optString("nsDomain", ""),
@@ -793,7 +853,7 @@ class AeroPrefs(private val context: Context) {
                             realityFingerprint = obj.optString("realityFingerprint", "chrome"),
                             flow = obj.optString("flow", ""),
                             obfsType = obj.optString("obfsType", ""),
-                            obfsPassword = obj.optString("obfsPassword", ""),
+                            obfsPassword = AeroSecretStore.decrypt(obj.optString("obfsPassword", "")),
                             portHopping = obj.optString("portHopping", ""),
                             upMbps = obj.optInt("upMbps", 100),
                             downMbps = obj.optInt("downMbps", 100),
@@ -801,15 +861,15 @@ class AeroPrefs(private val context: Context) {
                             remoteProxyHost = obj.optString("remoteProxyHost", ""),
                             remoteProxyPort = obj.optInt("remoteProxyPort", 8080).coerceIn(1, 65535),
                             remoteProxyUser = obj.optString("remoteProxyUser", ""),
-                            remoteProxyPass = obj.optString("remoteProxyPass", ""),
-                            sshPrivateKey = obj.optString("sshPrivateKey", ""),
+                            remoteProxyPass = AeroSecretStore.decrypt(obj.optString("remoteProxyPass", "")),
+                            sshPrivateKey = AeroSecretStore.decrypt(obj.optString("sshPrivateKey", "")),
                             sshCompression = obj.optBoolean("sshCompression", false),
                             udpgwPort = obj.optInt("udpgwPort", 7300).coerceIn(1, 65535),
                             httpHostHeader = obj.optString("httpHostHeader", ""),
                             realitySpiderX = obj.optString("realitySpiderX", ""),
                             muxEnabled = obj.optBoolean("muxEnabled", false),
                             muxConcurrency = obj.optInt("muxConcurrency", 8).coerceIn(1, 128),
-                            customXrayJson = obj.optString("customXrayJson", ""),
+                            customXrayJson = AeroSecretStore.decrypt(obj.optString("customXrayJson", "")),
                             slowDnsResolver = obj.optString("slowDnsResolver", "1.1.1.1")
                         )
                     )

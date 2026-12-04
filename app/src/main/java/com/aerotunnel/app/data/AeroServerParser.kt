@@ -16,6 +16,8 @@ object AeroServerParser {
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     )
 
+    private val ALLOWED_XRAY_NETWORKS = setOf("tcp", "raw", "ws", "httpupgrade", "xhttp", "grpc", "kcp")
+
     private val uriSchemePrefixes = listOf(
         "vmess://", "vless://", "trojan://", "hy2://", "hysteria2://",
         "hysteria://", "ss://", "wireguard://", "wg://", "ssh://"
@@ -144,6 +146,41 @@ object AeroServerParser {
         }.getOrNull()
     }
 
+    private fun splitUriAndFragment(rawUri: String): Pair<String, String> {
+        val hashIdx = rawUri.indexOf('#')
+        if (hashIdx < 0) return rawUri to ""
+        val base = rawUri.substring(0, hashIdx)
+        val rawFrag = rawUri.substring(hashIdx + 1)
+        val decodedFrag = runCatching { URLDecoder.decode(rawFrag, "UTF-8") }
+            .getOrDefault(rawFrag)
+            .trim()
+        return base to decodedFrag
+    }
+
+    private fun parseHostPortLiteral(spec: String, defaultPort: Int): Pair<String, Int> {
+        val clean = spec.trim()
+        if (clean.startsWith("[")) {
+            val endIdx = clean.indexOf(']')
+            if (endIdx > 0) {
+                val host = clean.substring(1, endIdx).trim()
+                val port = clean.substring(endIdx + 1)
+                    .removePrefix(":")
+                    .toIntOrNull()
+                    ?.coerceIn(1, 65535) ?: defaultPort
+                return host to port
+            }
+        }
+        val firstColon = clean.indexOf(':')
+        val lastColon = clean.lastIndexOf(':')
+        return if (lastColon > 0 && firstColon == lastColon) {
+            val host = clean.substring(0, lastColon).trim()
+            val port = clean.substring(lastColon + 1).toIntOrNull()?.coerceIn(1, 65535) ?: defaultPort
+            host to port
+        } else {
+            clean to defaultPort
+        }
+    }
+
     private fun parseVmessUri(uri: String): AeroServer? {
         val jsonStr = decodeBase64Flexible(uri.substringAfter("://")) ?: return null
         val map = runCatching { PureJsonParser(jsonStr).parseRootObject() }.getOrNull() ?: return null
@@ -163,7 +200,9 @@ object AeroServerParser {
             else -> 0
         }
 
-        val network = ((map["net"] as? String) ?: "ws").lowercase(Locale.US).ifBlank { "ws" }
+        val rawNet = ((map["net"] as? String) ?: "ws").trim().lowercase(Locale.US).ifBlank { "ws" }
+        val normalizedNet = if (rawNet == "splithttp") "xhttp" else rawNet
+        val network = normalizedNet.takeIf { it in ALLOWED_XRAY_NETWORKS } ?: "ws"
         val path = ((map["path"] as? String) ?: "/").ifBlank { "/" }
         val tls = ((map["tls"] as? String) ?: "").equals("tls", ignoreCase = true)
         val rawHostHdr = (map["host"] as? String)?.trim().orEmpty()
@@ -199,18 +238,17 @@ object AeroServerParser {
     }
 
     private fun parseVlessOrTrojanUri(rawUri: String, protocol: String): AeroServer? {
-        val parsed = runCatching { URI(rawUri) }.getOrNull() ?: return null
+        val (baseUri, fragName) = splitUriAndFragment(rawUri)
+        val parsed = runCatching { URI(baseUri) }.getOrNull() ?: return null
         val host = parsed.host?.trim().orEmpty()
         val userInfo = parsed.userInfo?.trim().orEmpty()
         if (host.isEmpty() || userInfo.isEmpty()) return null
 
         val port = (if (parsed.port > 0) parsed.port else 443).coerceIn(1, 65535)
         val queryParams = parseQuery(parsed.rawQuery.orEmpty())
-        val rawNet = (queryParams["type"] ?: "tcp").lowercase(Locale.US)
-        val network = when (rawNet) {
-            "splithttp" -> "xhttp"
-            else -> rawNet
-        }
+        val rawNet = (queryParams["type"] ?: "tcp").trim().lowercase(Locale.US)
+        val normalizedNet = if (rawNet == "splithttp") "xhttp" else rawNet
+        val network = normalizedNet.takeIf { it in ALLOWED_XRAY_NETWORKS } ?: "tcp"
         val security = (queryParams["security"] ?: "tls").lowercase(Locale.US)
         val tls = security == "tls" || security == "xtls" || security == "reality"
         val httpHostHeader = queryParams["host"].orEmpty().trim()
@@ -219,9 +257,7 @@ object AeroServerParser {
         val grpcMode = (queryParams["mode"] ?: "gun").ifBlank { "gun" }
         val alpn = queryParams["alpn"]?.trim().orEmpty().ifBlank { "h2,http/1.1" }
         val spx = queryParams["spx"].orEmpty().trim()
-        val name = parsed.fragment?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }?.trim().orEmpty().ifBlank { "$protocol • $host" }
+        val name = fragName.ifBlank { "$protocol • $host" }
 
         return AeroServer(
             id = nextId(protocol.lowercase(Locale.US)),
@@ -269,7 +305,8 @@ object AeroServerParser {
     }
 
     private fun parseHysteria2Uri(rawUri: String): AeroServer? {
-        val (safeUri, inlineHop) = normalizePortHoppingUri(rawUri)
+        val (baseUri, fragName) = splitUriAndFragment(rawUri)
+        val (safeUri, inlineHop) = normalizePortHoppingUri(baseUri)
         val parsed = runCatching { URI(safeUri) }.getOrNull() ?: return null
         val host = parsed.host?.trim().orEmpty()
         if (host.isEmpty()) return null
@@ -282,9 +319,7 @@ object AeroServerParser {
         val obfsPwd = (query["obfs-password"] ?: query["obfsParam"]).orEmpty()
         val mport = (query["mport"] ?: inlineHop).orEmpty()
         val insecure = (query["insecure"] ?: "0") == "1"
-        val name = parsed.fragment?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }?.trim().orEmpty().ifBlank { "Hysteria2 • $host" }
+        val name = fragName.ifBlank { "Hysteria2 • $host" }
 
         return AeroServer(
             id = nextId("hy2"),
@@ -309,7 +344,8 @@ object AeroServerParser {
     }
 
     private fun parseHysteria1OrSlowUdpUri(rawUri: String): AeroServer? {
-        val (safeUri, inlineHop) = normalizePortHoppingUri(rawUri)
+        val (baseUri, fragName) = splitUriAndFragment(rawUri)
+        val (safeUri, inlineHop) = normalizePortHoppingUri(baseUri)
         val parsed = runCatching { URI(safeUri) }.getOrNull() ?: return null
         val host = parsed.host?.trim().orEmpty()
         if (host.isEmpty()) return null
@@ -327,9 +363,7 @@ object AeroServerParser {
         val mport = (query["mport"] ?: inlineHop).orEmpty()
         val alpn = (query["alpn"] ?: "h3").ifBlank { "h3" }
         val transportProto = (query["protocol"] ?: "udp").lowercase(Locale.US)
-        val name = parsed.fragment?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }?.trim().orEmpty().ifBlank { "$proto • $host" }
+        val name = fragName.ifBlank { "$proto • $host" }
 
         return AeroServer(
             id = nextId(proto.lowercase(Locale.US)),
@@ -373,16 +407,18 @@ object AeroServerParser {
             val decodedUser = decodeBase64Flexible(userPart) ?: userPart
             method = decodedUser.substringBefore(":", "aes-256-gcm")
             password = decodedUser.substringAfter(":", "")
-            host = hostPart.substringBefore(":")
-            port = hostPart.substringAfter(":", "443").toIntOrNull()?.coerceIn(1, 65535) ?: 443
+            val (h, p) = parseHostPortLiteral(hostPart, 443)
+            host = h
+            port = p
         } else {
             val decodedAll = decodeBase64Flexible(body) ?: return null
             val creds = decodedAll.substringBefore("@")
             val hostPart = decodedAll.substringAfter("@", "")
             method = creds.substringBefore(":", "aes-256-gcm")
             password = creds.substringAfter(":", "")
-            host = hostPart.substringBefore(":")
-            port = hostPart.substringAfter(":", "443").toIntOrNull()?.coerceIn(1, 65535) ?: 443
+            val (h, p) = parseHostPortLiteral(hostPart, 443)
+            host = h
+            port = p
         }
 
         if (host.isBlank() || password.isBlank()) return null
@@ -403,7 +439,8 @@ object AeroServerParser {
     }
 
     private fun parseWireGuardUri(rawUri: String): AeroServer? {
-        val normalized = rawUri.replaceFirst("wg://", "wireguard://", ignoreCase = true)
+        val (baseUri, fragName) = splitUriAndFragment(rawUri)
+        val normalized = baseUri.replaceFirst("wg://", "wireguard://", ignoreCase = true)
         val parsed = runCatching { URI(normalized) }.getOrNull() ?: return null
         val host = parsed.host?.trim().orEmpty()
         val privKey = parsed.userInfo?.trim().orEmpty()
@@ -413,7 +450,7 @@ object AeroServerParser {
         val query = parseQuery(parsed.rawQuery.orEmpty())
         val pubKey = query["publickey"] ?: query["pub"] ?: ""
         val addr = query["address"] ?: "10.66.66.2/32"
-        val name = parsed.fragment?.trim().orEmpty().ifBlank { "WireGuard • $host" }
+        val name = fragName.ifBlank { "WireGuard • $host" }
 
         return AeroServer(
             id = nextId("wg"),
@@ -450,8 +487,7 @@ object AeroServerParser {
                 "endpoint" -> endpoint = value
             }
         }
-        val host = endpoint.substringBeforeLast(":").trim()
-        val port = endpoint.substringAfterLast(":", "51820").toIntOrNull()?.coerceIn(1, 65535) ?: 51820
+        val (host, port) = parseHostPortLiteral(endpoint, 51820)
         if (host.isEmpty() || privKey.isEmpty() || pubKey.isEmpty()) return null
 
         return AeroServer(
@@ -497,7 +533,8 @@ object AeroServerParser {
     }
 
     private fun parseSshUri(rawUri: String): AeroServer? {
-        val parsed = runCatching { URI(rawUri) }.getOrNull() ?: return null
+        val (baseUri, fragName) = splitUriAndFragment(rawUri)
+        val parsed = runCatching { URI(baseUri) }.getOrNull() ?: return null
         val host = parsed.host?.trim().orEmpty()
         if (host.isEmpty()) return null
         val userInfo = parsed.userInfo.orEmpty()
@@ -513,9 +550,7 @@ object AeroServerParser {
         val proxyPass = query["ppass"].orEmpty()
         val comp = query["comp"] == "1" || query["comp"].equals("true", ignoreCase = true)
         val udpgw = query["udpgw"]?.toIntOrNull()?.coerceIn(1, 65535) ?: 7300
-        val name = parsed.fragment?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }?.trim().orEmpty().ifBlank { "SSH • $host" }
+        val name = fragName.ifBlank { "SSH • $host" }
 
         val method = when {
             query["sni"] != null || port == 443 -> "SSL"
