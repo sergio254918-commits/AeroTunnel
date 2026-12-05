@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,10 +20,14 @@ import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 object AeroPcapWriter {
@@ -32,15 +37,26 @@ object AeroPcapWriter {
     private const val PCAP_VERSION_MINOR = 4
     private const val PCAP_SNAPLEN = 65535
     private const val LINKTYPE_RAW = 101
+    private const val WRITER_QUEUE_CAPACITY = 1024
+    private val STOP_SENTINEL = ByteArray(0)
 
     val bytesWritten = AtomicLong(0L)
     val packetsWritten = AtomicLong(0L)
+    val droppedPackets = AtomicLong(0L)
+
+    private val outputLock = Any()
 
     @Volatile
     private var currentFile: File? = null
 
     @Volatile
     private var outputStream: BufferedOutputStream? = null
+
+    @Volatile
+    private var writeQueue: LinkedBlockingQueue<ByteArray>? = null
+
+    @Volatile
+    private var writerThread: Thread? = null
 
     @Volatile
     private var maxFileBytes: Long = 25L * 1024 * 1024
@@ -83,49 +99,121 @@ object AeroPcapWriter {
             file.parentFile?.mkdirs()
             val bos = BufferedOutputStream(FileOutputStream(file, false), 16 * 1024)
             val hdr = buildGlobalHeaderBytes()
-            bos.write(hdr)
-            bos.flush()
-            currentFile = file
-            outputStream = bos
+            synchronized(outputLock) {
+                bos.write(hdr)
+                bos.flush()
+                currentFile = file
+                outputStream = bos
+            }
+            val queue = LinkedBlockingQueue<ByteArray>(WRITER_QUEUE_CAPACITY)
+            writeQueue = queue
             maxFileBytes = maxBytes.coerceAtLeast(1024L * 64L)
             bytesWritten.set(hdr.size.toLong())
             packetsWritten.set(0L)
+            droppedPackets.set(0L)
             isRecording = true
+
+            val t = Thread({
+                var sinceFlush = 0
+                while (true) {
+                    val rec = try {
+                        queue.poll(250L, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        if (!isRecording && queue.isEmpty()) break
+                        continue
+                    }
+                    if (rec == null) {
+                        if (sinceFlush > 0) {
+                            synchronized(outputLock) {
+                                runCatching { bos.flush() }
+                            }
+                            sinceFlush = 0
+                        }
+                        if (!isRecording && queue.isEmpty()) break
+                        continue
+                    }
+                    if (rec === STOP_SENTINEL) {
+                        break
+                    }
+                    val written = synchronized(outputLock) {
+                        if (bytesWritten.get() + rec.size > maxFileBytes) {
+                            false
+                        } else {
+                            runCatching {
+                                bos.write(rec)
+                                bytesWritten.addAndGet(rec.size.toLong())
+                                packetsWritten.incrementAndGet()
+                                true
+                            }.getOrDefault(false)
+                        }
+                    }
+                    if (written) {
+                        sinceFlush++
+                        if (sinceFlush >= 64) {
+                            synchronized(outputLock) {
+                                runCatching { bos.flush() }
+                            }
+                            sinceFlush = 0
+                        }
+                    }
+                }
+                synchronized(outputLock) {
+                    runCatching { bos.flush() }
+                }
+            }, "aero-pcap-writer").apply {
+                isDaemon = true
+                start()
+            }
+            writerThread = t
             true
         }.getOrDefault(false)
     }
 
-    @Synchronized
     fun writePacket(data: ByteArray, length: Int, timestampMs: Long) {
-        val out = outputStream ?: return
         if (!isRecording || length <= 0) return
+        val q = writeQueue ?: return
         val record = buildPacketRecordBytes(data, length, timestampMs)
-        if (bytesWritten.get() + record.size > maxFileBytes) {
-            return
-        }
-        runCatching {
-            out.write(record)
-            bytesWritten.addAndGet(record.size.toLong())
-            packetsWritten.incrementAndGet()
-            if (packetsWritten.get() % 16L == 0L) {
-                out.flush()
-            }
+        if (!q.offer(record)) {
+            q.poll()
+            droppedPackets.incrementAndGet()
+            q.offer(record)
         }
     }
 
     @Synchronized
     fun flush() {
-        runCatching { outputStream?.flush() }
+        synchronized(outputLock) {
+            runCatching { outputStream?.flush() }
+        }
     }
 
     @Synchronized
     fun stop() {
         isRecording = false
-        runCatching {
-            outputStream?.flush()
-            outputStream?.close()
+        val q = writeQueue
+        val t = writerThread
+        if (q != null) {
+            if (!q.offer(STOP_SENTINEL)) {
+                q.poll()
+                droppedPackets.incrementAndGet()
+                q.offer(STOP_SENTINEL)
+            }
         }
-        outputStream = null
+        if (t != null) {
+            runCatching { t.join(2500L) }
+            if (t.isAlive) {
+                t.interrupt()
+            }
+        }
+        writerThread = null
+        writeQueue = null
+        synchronized(outputLock) {
+            runCatching {
+                outputStream?.flush()
+                outputStream?.close()
+            }
+            outputStream = null
+        }
     }
 
     @Synchronized
@@ -135,6 +223,7 @@ object AeroPcapWriter {
         stop()
         bytesWritten.set(0L)
         packetsWritten.set(0L)
+        droppedPackets.set(0L)
         if (f != null && f.exists()) {
             runCatching { f.delete() }
         }
@@ -146,20 +235,22 @@ object AeroPcapWriter {
     @Synchronized
     fun copyCaptureTo(dest: OutputStream): Long {
         flush()
-        val f = currentFile ?: return 0L
-        if (!f.exists() || f.length() == 0L) return 0L
-        var total = 0L
-        FileInputStream(f).use { input ->
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                dest.write(buf, 0, read)
-                total += read
+        synchronized(outputLock) {
+            val f = currentFile ?: return 0L
+            if (!f.exists() || f.length() == 0L) return 0L
+            var total = 0L
+            FileInputStream(f).use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    dest.write(buf, 0, read)
+                    total += read
+                }
+                dest.flush()
             }
-            dest.flush()
+            return total
         }
-        return total
     }
 
     fun getCaptureFile(): File? = currentFile
@@ -189,6 +280,7 @@ object AeroPcapOverIpServer {
     val connectedClients: StateFlow<Int> = _connectedClients.asStateFlow()
 
     private val clientQueues = CopyOnWriteArrayList<Channel<ByteArray>>()
+    private val clientSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -222,8 +314,9 @@ object AeroPcapOverIpServer {
                     } catch (_: Exception) {
                         break
                     }
+                    clientSockets.add(client)
                     launch {
-                        val queue = Channel<ByteArray>(capacity = 256)
+                        val queue = Channel<ByteArray>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
                         clientQueues.add(queue)
                         _connectedClients.update { it + 1 }
                         try {
@@ -238,6 +331,7 @@ object AeroPcapOverIpServer {
                             // Cliente desconectado (Wireshark / nc cerrado)
                         } finally {
                             clientQueues.remove(queue)
+                            clientSockets.remove(client)
                             queue.close()
                             _connectedClients.update { (it - 1).coerceAtLeast(0) }
                             runCatching { client.close() }
@@ -270,6 +364,8 @@ object AeroPcapOverIpServer {
         acceptJob = null
         clientQueues.forEach { it.close() }
         clientQueues.clear()
+        clientSockets.forEach { runCatching { it.close() } }
+        clientSockets.clear()
         serverScope?.coroutineContext?.get(Job)?.cancel()
         serverScope = null
         _isRunning.value = false

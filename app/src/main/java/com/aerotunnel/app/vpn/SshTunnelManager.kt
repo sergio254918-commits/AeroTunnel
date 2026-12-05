@@ -1,5 +1,6 @@
 package com.aerotunnel.app.vpn
 
+import com.aerotunnel.app.network.AeroRelayPool
 import com.aerotunnel.app.network.NetworkTools
 import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.HostKey
@@ -27,9 +28,9 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
-import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -94,8 +95,8 @@ class SshTunnelManager {
     @Volatile
     private var socksServerSocket: ServerSocket? = null
 
-    private val activeClientSockets: MutableSet<Socket> =
-        Collections.synchronizedSet(HashSet())
+    private val activeClientSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val activeChannels: MutableSet<ChannelDirectTCPIP> = ConcurrentHashMap.newKeySet()
 
     private var socksScope: CoroutineScope? = null
     private var socksAcceptJob: Job? = null
@@ -321,13 +322,17 @@ class SshTunnelManager {
                         break
                     }
                     activeClientSockets.add(client)
-                    launch {
+                    val launched = AeroRelayPool.tryLaunch(scope) {
                         try {
                             runCatching { handleSocks5Client(client) }
                         } finally {
                             activeClientSockets.remove(client)
                             runCatching { client.close() }
                         }
+                    }
+                    if (launched == null) {
+                        activeClientSockets.remove(client)
+                        runCatching { client.close() }
                     }
                 }
             }
@@ -340,10 +345,10 @@ class SshTunnelManager {
     fun stopLocalSocks5Server() {
         runCatching { socksServerSocket?.close() }
         socksServerSocket = null
-        synchronized(activeClientSockets) {
-            activeClientSockets.forEach { sock -> runCatching { sock.close() } }
-            activeClientSockets.clear()
-        }
+        activeClientSockets.forEach { sock -> runCatching { sock.close() } }
+        activeClientSockets.clear()
+        activeChannels.forEach { ch -> runCatching { ch.disconnect() } }
+        activeChannels.clear()
         socksAcceptJob?.cancel()
         socksAcceptJob = null
         socksScope?.coroutineContext?.get(Job)?.cancel()
@@ -412,12 +417,14 @@ class SshTunnelManager {
             return
         }
 
+        activeChannels.add(channel)
         try {
             client.soTimeout = 0
             output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
             relayChannel(client, channel)
         } finally {
+            activeChannels.remove(channel)
             runCatching { channel.disconnect() }
         }
     }
@@ -430,16 +437,21 @@ class SshTunnelManager {
         val clientOut = client.getOutputStream()
         val chIn = channel.inputStream
         val chOut = channel.outputStream
-        val j1 = launch(Dispatchers.IO) {
-            copyStream(clientIn, chOut)
-            runCatching { chOut.close() }
+        try {
+            val j1 = launch(AeroRelayPool.dispatcher) {
+                copyStream(clientIn, chOut)
+                runCatching { chOut.close() }
+            }
+            val j2 = launch(AeroRelayPool.dispatcher) {
+                copyStream(chIn, clientOut)
+                runCatching { client.shutdownOutput() }
+            }
+            j1.join()
+            j2.join()
+        } catch (_: RejectedExecutionException) {
+            runCatching { channel.disconnect() }
+            runCatching { client.close() }
         }
-        val j2 = launch(Dispatchers.IO) {
-            copyStream(chIn, clientOut)
-            runCatching { client.shutdownOutput() }
-        }
-        j1.join()
-        j2.join()
     }
 
     private fun copyStream(input: InputStream, output: OutputStream) {

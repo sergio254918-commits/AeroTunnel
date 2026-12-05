@@ -4,14 +4,16 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileDescriptor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Puente TUN <-> Socketpair para inspección L3/L4/L7 en tiempo real, Firewall y exportación PCAP
@@ -20,19 +22,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AeroPacketTapBridge(
     private val tunPfd: ParcelFileDescriptor,
     private val inspectPackets: Boolean = true,
-    private val onBlockLog: (String) -> Unit = {}
+    private val onBlockLog: (String) -> Unit = {},
+    private val onFatalError: (String) -> Unit = {}
 ) {
     private val bridgeFd = FileDescriptor()
     private val xraySideFd = FileDescriptor()
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val fatalReported = AtomicBoolean(false)
     private val tunWriteLock = Any()
-    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bridgeThreadSeq = AtomicInteger(0)
+    private val bridgeExecutor = Executors.newFixedThreadPool(2) { runnable ->
+        Thread(runnable, "aero-tap-bridge-${bridgeThreadSeq.incrementAndGet()}").apply {
+            isDaemon = true
+        }
+    }
+    private val bridgeScope = CoroutineScope(SupervisorJob() + bridgeExecutor.asCoroutineDispatcher())
 
     private var outboundJob: Job? = null
     private var inboundJob: Job? = null
 
     val xrayTunFd: Int
+
+    fun isRunning(): Boolean = running.get() && !closed.get()
 
     init {
         Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_DGRAM, 0, bridgeFd, xraySideFd)
@@ -48,10 +60,18 @@ class AeroPacketTapBridge(
         } catch (t: Throwable) {
             runCatching { Os.close(bridgeFd) }
             runCatching { Os.close(xraySideFd) }
+            bridgeExecutor.shutdownNow()
             throw t
         }
         // Xray usará xrayTunFd; podemos cerrar xraySideFd local sin afectar el dup.
         runCatching { Os.close(xraySideFd) }
+    }
+
+    private fun reportFatal(msg: String) {
+        if (fatalReported.compareAndSet(false, true)) {
+            stop()
+            onFatalError(msg)
+        }
     }
 
     fun start() {
@@ -65,10 +85,18 @@ class AeroPacketTapBridge(
             while (isActive && running.get()) {
                 val len = try {
                     Os.read(tunFd, buf, 0, buf.size)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (running.get() && isActive) {
+                        reportFatal("TapBridge interrumpido al leer TUN: ${e.message ?: e.javaClass.simpleName}")
+                    }
                     break
                 }
-                if (len <= 0) break
+                if (len <= 0) {
+                    if (running.get() && isActive) {
+                        reportFatal("TapBridge interrumpido: EOF en TUN")
+                    }
+                    break
+                }
 
                 val nowMs = System.currentTimeMillis()
                 if (AeroPcapWriter.isRecording) {
@@ -82,6 +110,19 @@ class AeroPacketTapBridge(
                 if (inspectPackets || AeroFirewallEngine.enabled || AeroFirewallEngine.adBlockEnabled) {
                     val parsed = AeroPacketParser.parseIpPacket(buf, len)
                     if (parsed != null) {
+                        if (parsed.protocol == AeroPacketParser.PROTO_TCP &&
+                            (parsed.tcpFlags and 0x02) != 0 &&
+                            (parsed.tcpFlags and 0x10) == 0
+                        ) {
+                            AeroTrafficRepository.invalidateFlowUid(
+                                protocol = parsed.protocol,
+                                srcIp = parsed.srcIp,
+                                srcPort = parsed.srcPort,
+                                dstIp = parsed.dstIp,
+                                dstPort = parsed.dstPort
+                            )
+                        }
+
                         val dns = if (parsed.protocol == AeroPacketParser.PROTO_UDP &&
                             (parsed.dstPort == 53 || parsed.srcPort == 53) &&
                             parsed.payloadLength >= 12
@@ -110,12 +151,15 @@ class AeroPacketTapBridge(
                             dstPort = parsed.dstPort
                         )
 
-                        val effectiveHost = listOf(
-                            tls?.sni.orEmpty(),
-                            http?.host.orEmpty(),
-                            dns?.queryDomain.orEmpty(),
-                            AeroTrafficRepository.lookupCachedHost(parsed.dstIp)
-                        ).firstOrNull { it.isNotBlank() }.orEmpty()
+                        val sniHost = tls?.sni.orEmpty()
+                        val httpHost = http?.host.orEmpty()
+                        val dnsHost = dns?.queryDomain.orEmpty()
+                        val effectiveHost = when {
+                            sniHost.isNotBlank() -> sniHost
+                            httpHost.isNotBlank() -> httpHost
+                            dnsHost.isNotBlank() -> dnsHost
+                            else -> AeroTrafficRepository.lookupCachedHost(parsed.dstIp)
+                        }
 
                         val decision = AeroFirewallEngine.evaluate(
                             uid = uid,
@@ -158,7 +202,10 @@ class AeroPacketTapBridge(
                 if (shouldForward) {
                     try {
                         Os.write(bridgeFd, buf, 0, len)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        if (running.get() && isActive) {
+                            reportFatal("TapBridge interrumpido al escribir a Xray: ${e.message ?: e.javaClass.simpleName}")
+                        }
                         break
                     }
                 }
@@ -170,10 +217,18 @@ class AeroPacketTapBridge(
             while (isActive && running.get()) {
                 val len = try {
                     Os.read(bridgeFd, buf, 0, buf.size)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (running.get() && isActive) {
+                        reportFatal("TapBridge interrumpido al leer desde Xray: ${e.message ?: e.javaClass.simpleName}")
+                    }
                     break
                 }
-                if (len <= 0) break
+                if (len <= 0) {
+                    if (running.get() && isActive) {
+                        reportFatal("TapBridge interrumpido: EOF desde Xray")
+                    }
+                    break
+                }
 
                 val nowMs = System.currentTimeMillis()
                 if (AeroPcapWriter.isRecording) {
@@ -214,7 +269,10 @@ class AeroPacketTapBridge(
                             Os.write(tunFd, buf, 0, len)
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (running.get() && isActive) {
+                        reportFatal("TapBridge interrumpido al escribir a TUN: ${e.message ?: e.javaClass.simpleName}")
+                    }
                     break
                 }
             }
@@ -235,5 +293,6 @@ class AeroPacketTapBridge(
         runCatching { Os.shutdown(bridgeFd, OsConstants.SHUT_RDWR) }
         runCatching { Os.close(bridgeFd) }
         bridgeScope.cancel()
+        bridgeExecutor.shutdownNow()
     }
 }

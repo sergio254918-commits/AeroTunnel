@@ -3,6 +3,7 @@ package com.aerotunnel.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -690,6 +691,19 @@ private fun FirewallSubTabContent(
             checked = adBlockEnabled,
             onCheckedChange = onToggleAdBlock
         )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            AeroGlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 14.dp,
+                contentPadding = PaddingValues(10.dp)
+            ) {
+                Text(
+                    text = "Aviso Android 8/9: la atribución por UID usa respaldo /proc/net; algunas ROMs restringen lectura y el Firewall por app requiere Android 10+.",
+                    color = Color(0xFFFFD54F),
+                    fontSize = 10.sp
+                )
+            }
+        }
 
         AeroGlassCard(
             modifier = Modifier.fillMaxWidth(),

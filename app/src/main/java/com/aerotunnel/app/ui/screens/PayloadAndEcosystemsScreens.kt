@@ -881,7 +881,7 @@ fun SettingsScreen(
 
             AeroSettingToggleCard(
                 title = "Auto-Reconexión Inteligente",
-                subtitle = "Vigila cambios de red y reintenta sonda activa (reconexión completa en Fase 2)",
+                subtitle = "Reconstruye automáticamente SSH/Xray con backoff exponencial al cambiar o perder la red",
                 checked = autoReconnect,
                 onCheckedChange = onToggleAutoReconnect
             )

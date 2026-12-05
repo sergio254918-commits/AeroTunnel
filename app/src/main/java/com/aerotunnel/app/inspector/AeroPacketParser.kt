@@ -50,9 +50,32 @@ object AeroPacketParser {
     const val PROTO_UDP = 17
     const val PROTO_ICMPV6 = 58
 
+    private val LINE_SPLIT_REGEX = Regex("\r?\n")
+
     private val httpRequestMethods = listOf(
         "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "CONNECT ", "OPTIONS ", "PATCH "
     )
+
+    internal fun looksLikeHttpStart(buffer: ByteArray, offset: Int, length: Int): Boolean {
+        if (length < 4 || offset < 0 || offset + length > buffer.size) return false
+        val b0 = buffer[offset].toInt() and 0xFF
+        val b1 = buffer[offset + 1].toInt() and 0xFF
+        val b2 = buffer[offset + 2].toInt() and 0xFF
+        val b3 = buffer[offset + 3].toInt() and 0xFF
+        return when (b0) {
+            'G'.code -> b1 == 'E'.code && b2 == 'T'.code && b3 == ' '.code
+            'P'.code -> (b1 == 'O'.code && b2 == 'S'.code && b3 == 'T'.code) ||
+                (b1 == 'U'.code && b2 == 'T'.code && b3 == ' '.code) ||
+                (b1 == 'A'.code && b2 == 'T'.code && b3 == 'C'.code)
+            'H'.code -> (b1 == 'E'.code && b2 == 'A'.code && b3 == 'D'.code) ||
+                (b1 == 'T'.code && b2 == 'T'.code && b3 == 'P'.code)
+            'h'.code -> b1 == 't'.code && b2 == 't'.code && b3 == 'p'.code
+            'D'.code -> b1 == 'E'.code && b2 == 'L'.code && b3 == 'E'.code
+            'C'.code -> b1 == 'O'.code && b2 == 'N'.code && b3 == 'N'.code
+            'O'.code -> b1 == 'P'.code && b2 == 'T'.code && b3 == 'I'.code
+            else -> false
+        }
+    }
 
     fun parseIpPacket(buffer: ByteArray, length: Int): ParsedIpPacket? {
         if (length < 20 || buffer.size < length) return null
@@ -96,7 +119,11 @@ object AeroPacketParser {
             nextHeader in listOf(0, 43, 44, 51, 60)
         ) {
             val extNext = buffer[offset].toInt() and 0xFF
-            val extLen = ((buffer[offset + 1].toInt() and 0xFF) + 1) * 8
+            val extLen = when (nextHeader) {
+                44 -> 8 // Fragment Header fijo de 8 bytes (RFC 8200)
+                51 -> ((buffer[offset + 1].toInt() and 0xFF) + 2) * 4 // AH (RFC 4302)
+                else -> ((buffer[offset + 1].toInt() and 0xFF) + 1) * 8
+            }
             if (extLen <= 0 || offset + extLen > effectiveTotalLen) break
             offset += extLen
             nextHeader = extNext
@@ -393,7 +420,7 @@ object AeroPacketParser {
     }
 
     fun parseHttpPayload(buffer: ByteArray, offset: Int, length: Int): HttpParsedInfo? {
-        if (length < 10 || offset < 0 || offset + length > buffer.size) return null
+        if (length < 10 || !looksLikeHttpStart(buffer, offset, length)) return null
         val previewLen = minOf(length, 2048)
         val raw = String(buffer, offset, previewLen, StandardCharsets.ISO_8859_1)
         val firstLine = raw.lineSequence().firstOrNull()?.trim().orEmpty()
@@ -404,7 +431,7 @@ object AeroPacketParser {
         if (!isRequest && !isResponse) return null
 
         val headerSection = raw.substringBefore("\r\n\r\n").substringBefore("\n\n")
-        val lines = headerSection.split(Regex("\r?\n"))
+        val lines = headerSection.split(LINE_SPLIT_REGEX)
         val headers = LinkedHashMap<String, String>()
         for (line in lines.drop(1)) {
             val idx = line.indexOf(':')
@@ -477,11 +504,12 @@ object AeroPacketParser {
 
     fun buildDnsNxdomainReply(requestIpPacket: ByteArray, length: Int): ByteArray? {
         val parsed = parseIpPacket(requestIpPacket, length) ?: return null
-        if (parsed.ipVersion != 4 || parsed.protocol != PROTO_UDP || parsed.dstPort != 53) return null
+        if (parsed.protocol != PROTO_UDP || parsed.dstPort != 53) return null
+        if (parsed.ipVersion != 4 && parsed.ipVersion != 6) return null
         if (parsed.payloadLength < 12) return null
 
         val dnsReq = requestIpPacket.copyOfRange(parsed.payloadOffset, parsed.payloadOffset + parsed.payloadLength)
-        // Mantener Transaction ID + Flags(QR=1,RD=copy,RA=1,RCODE=3 NXDOMAIN) + QDCOUNT=1 + Question section
+        // Mantener Transaction ID + Flags(QR=1,RD=copy,RA=1,RCODE=3 NXDOMAIN) + Question section
         val qdCount = u16(dnsReq, 4)
         var questionEnd = 12
         if (qdCount > 0) {
@@ -492,7 +520,7 @@ object AeroPacketParser {
         }
         val dnsResp = dnsReq.copyOf(questionEnd)
         val reqRd = dnsReq[2].toInt() and 0x01
-        dnsResp[2] = (0x81 or reqRd).toByte() // QR=1, Opcode=0, RD=reqRd
+        dnsResp[2] = (0x80 or reqRd).toByte() // QR=1, Opcode=0, RD=reqRd
         dnsResp[3] = 0x83.toByte()          // RA=1, RCODE=3 (NXDOMAIN)
         dnsResp[6] = 0
         dnsResp[7] = 0 // ANCOUNT = 0
@@ -501,9 +529,38 @@ object AeroPacketParser {
         dnsResp[10] = 0
         dnsResp[11] = 0 // ARCOUNT = 0
 
+        val udpLen = 8 + dnsResp.size
+        if (parsed.ipVersion == 6) {
+            if (length < 40) return null
+            val totalLen = 40 + udpLen
+            val pkt = ByteArray(totalLen)
+            pkt[0] = 0x60.toByte()
+            pkt[4] = (udpLen ushr 8).toByte()
+            pkt[5] = (udpLen and 0xFF).toByte()
+            pkt[6] = PROTO_UDP.toByte()
+            pkt[7] = 64.toByte()
+            System.arraycopy(requestIpPacket, 24, pkt, 8, 16)
+            System.arraycopy(requestIpPacket, 8, pkt, 24, 16)
+
+            pkt[40] = (parsed.dstPort ushr 8).toByte()
+            pkt[41] = (parsed.dstPort and 0xFF).toByte()
+            pkt[42] = (parsed.srcPort ushr 8).toByte()
+            pkt[43] = (parsed.srcPort and 0xFF).toByte()
+            pkt[44] = (udpLen ushr 8).toByte()
+            pkt[45] = (udpLen and 0xFF).toByte()
+            pkt[46] = 0
+            pkt[47] = 0
+            System.arraycopy(dnsResp, 0, pkt, 48, dnsResp.size)
+
+            val udpSum = computeIpv6UdpChecksum(pkt, 40, udpLen)
+            val finalSum = if (udpSum == 0) 0xFFFF else udpSum
+            pkt[46] = (finalSum ushr 8).toByte()
+            pkt[47] = (finalSum and 0xFF).toByte()
+            return pkt
+        }
+
         val srcIpBytes = requestIpPacket.copyOfRange(16, 20)
         val dstIpBytes = requestIpPacket.copyOfRange(12, 16)
-        val udpLen = 8 + dnsResp.size
         val totalLen = 20 + udpLen
         val pkt = ByteArray(totalLen)
 
@@ -532,6 +589,34 @@ object AeroPacketParser {
 
         System.arraycopy(dnsResp, 0, pkt, 28, dnsResp.size)
         return pkt
+    }
+
+    internal fun computeIpv6UdpChecksum(pkt: ByteArray, udpOffset: Int, udpLen: Int): Int {
+        var sum = 0L
+        // Pseudo-header: src(16) + dst(16)
+        var i = 8
+        while (i < 40) {
+            sum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        // Upper-layer length (32-bit) + Next Header (17)
+        sum += (udpLen ushr 16) and 0xFFFF
+        sum += udpLen and 0xFFFF
+        sum += PROTO_UDP
+
+        var j = udpOffset
+        val end = udpOffset + udpLen
+        while (j + 1 < end) {
+            sum += ((pkt[j].toInt() and 0xFF) shl 8) or (pkt[j + 1].toInt() and 0xFF)
+            j += 2
+        }
+        if (j < end) {
+            sum += (pkt[j].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFFL) + (sum ushr 16)
+        }
+        return (sum.inv() and 0xFFFFL).toInt()
     }
 
     internal fun computeChecksum(data: ByteArray, offset: Int, length: Int): Int {

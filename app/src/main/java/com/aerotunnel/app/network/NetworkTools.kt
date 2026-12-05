@@ -34,6 +34,8 @@ import java.util.Base64
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
@@ -193,8 +195,7 @@ object NetworkTools {
         @Volatile
         private var requireAuthFlag: Boolean = true
 
-        private val activeClientSockets: MutableSet<Socket> =
-            Collections.synchronizedSet(HashSet())
+        private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
 
         private var serverSocket: ServerSocket? = null
         private var sessionScope: CoroutineScope? = null
@@ -311,16 +312,26 @@ object NetworkTools {
                             runCatching { client.close() }
                             continue
                         }
-                        activeClientSockets.add(client)
-                        launch {
+                        activeSockets.add(client)
+                        val launched = AeroRelayPool.tryLaunch(scope) {
                             _connectedClients.update { it + 1 }
                             try {
                                 handleProxyClient(client)
                             } finally {
-                                activeClientSockets.remove(client)
+                                activeSockets.remove(client)
                                 _connectedClients.update { (it - 1).coerceAtLeast(0) }
                                 runCatching { client.close() }
                             }
+                        }
+                        if (launched == null) {
+                            activeSockets.remove(client)
+                            runCatching {
+                                client.getOutputStream().write(
+                                    "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+                                        .toByteArray(Charsets.ISO_8859_1)
+                                )
+                            }
+                            runCatching { client.close() }
                         }
                     }
                 }
@@ -353,10 +364,8 @@ object NetworkTools {
             val port = _activePort.value
             runCatching { serverSocket?.close() }
             serverSocket = null
-            synchronized(activeClientSockets) {
-                activeClientSockets.forEach { sock -> runCatching { sock.close() } }
-                activeClientSockets.clear()
-            }
+            activeSockets.forEach { sock -> runCatching { sock.close() } }
+            activeSockets.clear()
             acceptJob?.cancel()
             acceptJob = null
             sessionScope?.coroutineContext?.get(Job)?.cancel()
@@ -440,10 +449,12 @@ object NetworkTools {
                     -1
                 }
                 if (vpnHttpPort > 0) {
-                    upstream = Socket().apply {
-                        connect(InetSocketAddress("127.0.0.1", vpnHttpPort), 8000)
-                        soTimeout = 0
+                    val sock = Socket().also {
+                        upstream = it
+                        activeSockets.add(it)
                     }
+                    sock.connect(InetSocketAddress("127.0.0.1", vpnHttpPort), 8000)
+                    sock.soTimeout = 0
                     client.soTimeout = 0
                     val sanitizedHeader = buildString {
                         append(requestLine).append("\r\n")
@@ -454,19 +465,21 @@ object NetworkTools {
                         }
                         append("\r\n")
                     }.toByteArray(Charsets.ISO_8859_1)
-                    val upOut = upstream.getOutputStream()
+                    val upOut = sock.getOutputStream()
                     upOut.write(sanitizedHeader)
                     if (leftoverLen > 0) {
                         upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
                     }
                     upOut.flush()
-                    relayBidirectional(client, upstream)
+                    relayBidirectional(client, sock)
                 } else if (method == "CONNECT") {
                     val (host, port) = parseHostPort(target, 443)
-                    upstream = Socket().apply {
-                        connect(InetSocketAddress(host, port), 8000)
-                        soTimeout = 0
+                    val sock = Socket().also {
+                        upstream = it
+                        activeSockets.add(it)
                     }
+                    sock.connect(InetSocketAddress(host, port), 8000)
+                    sock.soTimeout = 0
                     client.soTimeout = 0
 
                     clientOut.write(
@@ -476,19 +489,21 @@ object NetworkTools {
                     clientOut.flush()
 
                     if (leftoverLen > 0) {
-                        upstream.getOutputStream().write(headerData.bytes, leftoverOffset, leftoverLen)
-                        upstream.getOutputStream().flush()
+                        sock.getOutputStream().write(headerData.bytes, leftoverOffset, leftoverLen)
+                        sock.getOutputStream().flush()
                     }
 
-                    relayBidirectional(client, upstream)
+                    relayBidirectional(client, sock)
                 } else {
                     val (host, port, requestPath) = parseHttpTarget(target, hostHeader)
                     if (host.isBlank()) return
 
-                    upstream = Socket().apply {
-                        connect(InetSocketAddress(host, port), 8000)
-                        soTimeout = 0
+                    val sock = Socket().also {
+                        upstream = it
+                        activeSockets.add(it)
                     }
+                    sock.connect(InetSocketAddress(host, port), 8000)
+                    sock.soTimeout = 0
                     client.soTimeout = 0
 
                     val rebuilt = buildString {
@@ -504,14 +519,14 @@ object NetworkTools {
                         append("Connection: close\r\n\r\n")
                     }
 
-                    val upOut = upstream.getOutputStream()
+                    val upOut = sock.getOutputStream()
                     upOut.write(rebuilt.toByteArray(Charsets.ISO_8859_1))
                     if (leftoverLen > 0) {
                         upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
                     }
                     upOut.flush()
 
-                    relayBidirectional(client, upstream)
+                    relayBidirectional(client, sock)
                 }
             } catch (_: Exception) {
                 runCatching {
@@ -519,7 +534,10 @@ object NetworkTools {
                     clientOut.flush()
                 }
             } finally {
-                runCatching { upstream?.close() }
+                upstream?.let {
+                    activeSockets.remove(it)
+                    runCatching { it.close() }
+                }
             }
         }
 
@@ -529,16 +547,21 @@ object NetworkTools {
             val upIn = upstream.getInputStream()
             val upOut = upstream.getOutputStream()
 
-            val job1 = launch(Dispatchers.IO) {
-                copyStream(clientIn, upOut)
-                runCatching { upstream.shutdownOutput() }
+            try {
+                val job1 = launch(AeroRelayPool.dispatcher) {
+                    copyStream(clientIn, upOut)
+                    runCatching { upstream.shutdownOutput() }
+                }
+                val job2 = launch(AeroRelayPool.dispatcher) {
+                    copyStream(upIn, clientOut)
+                    runCatching { client.shutdownOutput() }
+                }
+                job1.join()
+                job2.join()
+            } catch (_: RejectedExecutionException) {
+                runCatching { upstream.close() }
+                runCatching { client.close() }
             }
-            val job2 = launch(Dispatchers.IO) {
-                copyStream(upIn, clientOut)
-                runCatching { client.shutdownOutput() }
-            }
-            job1.join()
-            job2.join()
         }
 
         private fun copyStream(input: InputStream, output: OutputStream) {

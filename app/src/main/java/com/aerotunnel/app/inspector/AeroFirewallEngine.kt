@@ -68,11 +68,34 @@ object AeroFirewallEngine {
         "settings-win.data.microsoft.com"
     )
 
+    private data class CompiledIpRule(
+        val original: String,
+        val isIpv6: Boolean,
+        val prefixLen: Int,
+        val v4Network: Int = 0,
+        val v4Mask: Int = 0,
+        val v6Bytes: ByteArray = ByteArray(0)
+    )
+
+    private data class CompiledFirewallState(
+        val blockedPackages: Map<String, String>,
+        val blockedUids: Map<Int, String>,
+        val blockedDomains: Map<String, String>,
+        val ipRules: List<CompiledIpRule>
+    ) {
+        companion object {
+            val EMPTY = CompiledFirewallState(emptyMap(), emptyMap(), emptyMap(), emptyList())
+        }
+    }
+
     @Volatile
     var enabled: Boolean = false
 
     @Volatile
     var adBlockEnabled: Boolean = false
+
+    @Volatile
+    private var compiledState: CompiledFirewallState = CompiledFirewallState.EMPTY
 
     private val rules = CopyOnWriteArrayList<FirewallRule>()
     private val packageUidMap = ConcurrentHashMap<String, Int>()
@@ -86,23 +109,74 @@ object AeroFirewallEngine {
         adBlockEnabled = adBlocklistEnabled
         rules.clear()
         rules.addAll(newRules)
+        rebuildCompiledState()
     }
 
     fun updateRules(newRules: List<FirewallRule>) {
         rules.clear()
         rules.addAll(newRules)
+        rebuildCompiledState()
     }
 
     fun currentRules(): List<FirewallRule> = rules.toList()
 
     fun setPackageUidMapping(pkg: String, uid: Int) {
         if (pkg.isNotBlank() && uid >= 0) {
-            packageUidMap[pkg.trim()] = uid
+            packageUidMap[pkg.trim().lowercase(Locale.US)] = uid
+            if (rules.any { it.enabled && it.type == FirewallRuleType.APP }) {
+                rebuildCompiledState()
+            }
         }
     }
 
     fun clearPackageUidMap() {
         packageUidMap.clear()
+        if (rules.any { it.enabled && it.type == FirewallRuleType.APP }) {
+            rebuildCompiledState()
+        }
+    }
+
+    private fun rebuildCompiledState() {
+        val pkgMap = HashMap<String, String>()
+        val uidMap = HashMap<Int, String>()
+        val domMap = HashMap<String, String>()
+        val ips = ArrayList<CompiledIpRule>()
+
+        for (rule in rules) {
+            if (!rule.enabled) continue
+            val valStr = rule.value.trim()
+            if (valStr.isEmpty()) continue
+            when (rule.type) {
+                FirewallRuleType.APP -> {
+                    val lower = valStr.lowercase(Locale.US)
+                    pkgMap[lower] = valStr
+                    val numericUid = valStr.toIntOrNull()
+                    if (numericUid != null && numericUid >= 0) {
+                        uidMap[numericUid] = valStr
+                    } else {
+                        packageUidMap[lower]?.let { mappedUid ->
+                            uidMap[mappedUid] = valStr
+                        }
+                    }
+                }
+                FirewallRuleType.DOMAIN -> {
+                    val norm = normalizeDomain(valStr)
+                    if (norm.isNotEmpty()) {
+                        domMap[norm] = valStr
+                    }
+                }
+                FirewallRuleType.IP_CIDR -> {
+                    compileIpRule(valStr)?.let { ips.add(it) }
+                }
+            }
+        }
+
+        compiledState = CompiledFirewallState(
+            blockedPackages = pkgMap,
+            blockedUids = uidMap,
+            blockedDomains = domMap,
+            ipRules = ips
+        )
     }
 
     fun evaluate(
@@ -115,44 +189,46 @@ object AeroFirewallEngine {
             return FirewallDecision(allowed = true)
         }
 
-        val cleanHost = hostName.trim().lowercase(Locale.US)
+        val cleanHost = normalizeDomain(hostName)
         val cleanIp = dstIp.trim()
-        val cleanPkg = packageName.trim()
+        val cleanPkg = packageName.trim().lowercase(Locale.US)
 
         if (enabled) {
-            for (rule in rules) {
-                if (!rule.enabled) continue
-                val valStr = rule.value.trim()
-                if (valStr.isEmpty()) continue
-                when (rule.type) {
-                    FirewallRuleType.APP -> {
-                        val ruleUid = packageUidMap[valStr]
-                        if ((cleanPkg.isNotEmpty() && cleanPkg.equals(valStr, ignoreCase = true)) ||
-                            (uid >= 0 && ruleUid != null && ruleUid == uid) ||
-                            (uid >= 0 && valStr == uid.toString())
-                        ) {
-                            return FirewallDecision(false, "Firewall App: $valStr")
-                        }
+            val state = compiledState
+            if (uid >= 0) {
+                state.blockedUids[uid]?.let { label ->
+                    return FirewallDecision(false, "Firewall App: $label")
+                }
+            }
+            if (cleanPkg.isNotEmpty()) {
+                state.blockedPackages[cleanPkg]?.let { label ->
+                    return FirewallDecision(false, "Firewall App: $label")
+                }
+            }
+            if (cleanHost.isNotEmpty() && state.blockedDomains.isNotEmpty()) {
+                findMatchingDomainValue(cleanHost, state.blockedDomains)?.let { label ->
+                    return FirewallDecision(false, "Firewall Dominio: $label")
+                }
+            }
+            if (cleanIp.isNotEmpty() && state.ipRules.isNotEmpty()) {
+                val ipV4 = ipv4ToInt(cleanIp)
+                val ipV6 = if (ipV4 == null) parseIpv6ToBytes(cleanIp) else null
+                for (ipRule in state.ipRules) {
+                    val matched = when {
+                        !ipRule.isIpv6 && ipV4 != null -> (ipV4 and ipRule.v4Mask) == ipRule.v4Network
+                        ipRule.isIpv6 && ipV6 != null -> matchesPrefixBytes(ipV6, ipRule.v6Bytes, ipRule.prefixLen)
+                        else -> false
                     }
-                    FirewallRuleType.DOMAIN -> {
-                        if (cleanHost.isNotEmpty() && matchesDomain(cleanHost, valStr)) {
-                            return FirewallDecision(false, "Firewall Dominio: $valStr")
-                        }
-                    }
-                    FirewallRuleType.IP_CIDR -> {
-                        if (cleanIp.isNotEmpty() && matchesIpOrCidr(cleanIp, valStr)) {
-                            return FirewallDecision(false, "Firewall IP: $valStr")
-                        }
+                    if (matched) {
+                        return FirewallDecision(false, "Firewall IP: ${ipRule.original}")
                     }
                 }
             }
         }
 
         if (adBlockEnabled && cleanHost.isNotEmpty()) {
-            for (adDomain in AD_TRACKER_DOMAINS) {
-                if (matchesDomain(cleanHost, adDomain)) {
-                    return FirewallDecision(false, "AdBlock/Tracker: $adDomain")
-                }
+            findMatchingDomainInSet(cleanHost, AD_TRACKER_DOMAINS)?.let { adDomain ->
+                return FirewallDecision(false, "AdBlock/Tracker: $adDomain")
             }
         }
 
@@ -160,30 +236,163 @@ object AeroFirewallEngine {
     }
 
     fun matchesDomain(domain: String, rulePattern: String): Boolean {
-        val cleanDomain = domain.trim().trimEnd('.').lowercase(Locale.US)
-        val cleanPattern = rulePattern.trim()
-            .removePrefix("*.")
-            .removePrefix(".")
-            .trimEnd('.')
-            .lowercase(Locale.US)
+        val cleanDomain = normalizeDomain(domain)
+        val cleanPattern = normalizeDomain(rulePattern)
         if (cleanDomain.isEmpty() || cleanPattern.isEmpty()) return false
         return cleanDomain == cleanPattern || cleanDomain.endsWith(".$cleanPattern")
     }
 
     fun matchesIpOrCidr(ip: String, rule: String): Boolean {
+        val compiled = compileIpRule(rule.trim()) ?: return false
         val cleanIp = ip.trim()
-        val cleanRule = rule.trim()
-        if (cleanIp.isEmpty() || cleanRule.isEmpty()) return false
-        if (!cleanRule.contains("/")) {
-            return cleanIp.equals(cleanRule, ignoreCase = true)
+        if (cleanIp.isEmpty()) return false
+        return if (!compiled.isIpv6) {
+            val v4 = ipv4ToInt(cleanIp) ?: return false
+            (v4 and compiled.v4Mask) == compiled.v4Network
+        } else {
+            val v6 = parseIpv6ToBytes(cleanIp) ?: return false
+            matchesPrefixBytes(v6, compiled.v6Bytes, compiled.prefixLen)
         }
-        val netStr = cleanRule.substringBefore("/").trim()
-        val prefix = cleanRule.substringAfter("/", "").trim().toIntOrNull() ?: return false
-        if (prefix !in 0..32) return false
-        val ipInt = ipv4ToInt(cleanIp) ?: return false
-        val netInt = ipv4ToInt(netStr) ?: return false
-        val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
-        return (ipInt and mask) == (netInt and mask)
+    }
+
+    private fun normalizeDomain(raw: String): String = raw.trim()
+        .removePrefix("*.")
+        .removePrefix(".")
+        .trimEnd('.')
+        .lowercase(Locale.US)
+
+    private fun findMatchingDomainValue(cleanHost: String, map: Map<String, String>): String? {
+        var idx = 0
+        while (true) {
+            val candidate = if (idx == 0) cleanHost else cleanHost.substring(idx)
+            map[candidate]?.let { return it }
+            val dot = cleanHost.indexOf('.', idx)
+            if (dot < 0 || dot + 1 >= cleanHost.length) break
+            idx = dot + 1
+        }
+        return null
+    }
+
+    private fun findMatchingDomainInSet(cleanHost: String, set: Set<String>): String? {
+        var idx = 0
+        while (true) {
+            val candidate = if (idx == 0) cleanHost else cleanHost.substring(idx)
+            if (candidate in set) return candidate
+            val dot = cleanHost.indexOf('.', idx)
+            if (dot < 0 || dot + 1 >= cleanHost.length) break
+            idx = dot + 1
+        }
+        return null
+    }
+
+    private fun compileIpRule(rawRule: String): CompiledIpRule? {
+        val cleanRule = rawRule.trim()
+        if (cleanRule.isEmpty()) return null
+        val hasSlash = cleanRule.contains('/')
+        val netPart = if (hasSlash) cleanRule.substringBefore('/').trim() else cleanRule
+        val prefixPart = if (hasSlash) cleanRule.substringAfter('/', "").trim().toIntOrNull() else null
+        if (hasSlash && prefixPart == null) return null
+
+        val v4 = ipv4ToInt(netPart)
+        if (v4 != null) {
+            val prefix = prefixPart ?: 32
+            if (prefix !in 0..32) return null
+            val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+            return CompiledIpRule(
+                original = cleanRule,
+                isIpv6 = false,
+                prefixLen = prefix,
+                v4Network = v4 and mask,
+                v4Mask = mask
+            )
+        }
+
+        val v6 = parseIpv6ToBytes(netPart) ?: return null
+        val prefix = prefixPart ?: 128
+        if (prefix !in 0..128) return null
+        return CompiledIpRule(
+            original = cleanRule,
+            isIpv6 = true,
+            prefixLen = prefix,
+            v6Bytes = v6
+        )
+    }
+
+    private fun matchesPrefixBytes(addr: ByteArray, net: ByteArray, prefixLen: Int): Boolean {
+        if (addr.size != 16 || net.size != 16) return false
+        val fullBytes = prefixLen / 8
+        for (i in 0 until fullBytes) {
+            if (addr[i] != net[i]) return false
+        }
+        val remBits = prefixLen % 8
+        if (remBits != 0) {
+            val mask = (0xFF shl (8 - remBits)) and 0xFF
+            if ((addr[fullBytes].toInt() and mask) != (net[fullBytes].toInt() and mask)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun parseIpv6ToBytes(ip: String): ByteArray? {
+        var clean = ip.trim().trim('[', ']')
+        val zoneIdx = clean.indexOf('%')
+        if (zoneIdx >= 0) {
+            clean = clean.substring(0, zoneIdx)
+        }
+        if (clean.isEmpty() || !clean.contains(':')) return null
+
+        val doubleColonIdx = clean.indexOf("::")
+        if (doubleColonIdx >= 0 && clean.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+        val headGroups = ArrayList<Int>(8)
+        val tailGroups = ArrayList<Int>(8)
+
+        fun parseSegment(seg: String, out: MutableList<Int>): Boolean {
+            if (seg.isEmpty()) return true
+            val parts = seg.split(':')
+            for (idx in parts.indices) {
+                val part = parts[idx]
+                if (part.isEmpty()) return false
+                if (part.contains('.')) {
+                    if (idx != parts.lastIndex) return false
+                    val v4 = ipv4ToInt(part) ?: return false
+                    out.add((v4 ushr 16) and 0xFFFF)
+                    out.add(v4 and 0xFFFF)
+                } else {
+                    if (part.length > 4) return false
+                    val group = part.toIntOrNull(16) ?: return false
+                    if (group !in 0..0xFFFF) return false
+                    out.add(group)
+                }
+            }
+            return true
+        }
+
+        if (doubleColonIdx >= 0) {
+            val left = clean.substring(0, doubleColonIdx)
+            val right = clean.substring(doubleColonIdx + 2)
+            if (!parseSegment(left, headGroups)) return null
+            if (!parseSegment(right, tailGroups)) return null
+            if (headGroups.size + tailGroups.size > 8) return null
+        } else {
+            if (!parseSegment(clean, headGroups)) return null
+            if (headGroups.size != 8) return null
+        }
+
+        val out = ByteArray(16)
+        val zeroGroups = 8 - headGroups.size - tailGroups.size
+        var pos = 0
+        for (g in headGroups) {
+            out[pos++] = ((g ushr 8) and 0xFF).toByte()
+            out[pos++] = (g and 0xFF).toByte()
+        }
+        pos += zeroGroups * 2
+        for (g in tailGroups) {
+            out[pos++] = ((g ushr 8) and 0xFF).toByte()
+            out[pos++] = (g and 0xFF).toByte()
+        }
+        return out
     }
 
     private fun ipv4ToInt(ip: String): Int? {
