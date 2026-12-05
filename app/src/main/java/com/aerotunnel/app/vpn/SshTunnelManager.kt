@@ -373,44 +373,14 @@ class SshTunnelManager {
         output.flush()
 
         // 2. Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
-        val reqVer = input.readUnsignedByte()
-        val cmd = input.readUnsignedByte()
-        input.readUnsignedByte() // RSV
-        val atyp = input.readUnsignedByte()
-
-        if (reqVer != 0x05 || cmd != 0x01) {
-            output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+        val req = readSocks5ConnectRequest(input) ?: return
+        if (req.errorCode != 0) {
+            output.write(byteArrayOf(0x05, req.errorCode.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
             return
         }
 
-        val targetHost = when (atyp) {
-            0x01 -> {
-                val addr = ByteArray(4)
-                input.readFully(addr)
-                InetAddress.getByAddress(addr).hostAddress ?: ""
-            }
-            0x03 -> {
-                val len = input.readUnsignedByte()
-                val domainBytes = ByteArray(len)
-                input.readFully(domainBytes)
-                String(domainBytes, StandardCharsets.UTF_8)
-            }
-            0x04 -> {
-                val addr = ByteArray(16)
-                input.readFully(addr)
-                InetAddress.getByAddress(addr).hostAddress ?: ""
-            }
-            else -> ""
-        }
-        val targetPort = input.readUnsignedShort()
-        if (targetHost.isBlank() || targetPort !in 1..65535) {
-            output.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-            output.flush()
-            return
-        }
-
-        val channel = openDirectChannel(targetHost, targetPort)
+        val channel = openDirectChannel(req.targetHost, req.targetPort)
         if (channel == null) {
             output.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
@@ -504,8 +474,52 @@ class SshTunnelManager {
         return ssl
     }
 
+    internal data class Socks5ConnectRequest(
+        val cmd: Int,
+        val targetHost: String,
+        val targetPort: Int,
+        val errorCode: Int = 0
+    )
+
     companion object {
         private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
+
+        internal fun readSocks5ConnectRequest(input: DataInputStream): Socks5ConnectRequest? {
+            val reqVer = input.readUnsignedByte()
+            if (reqVer != 0x05) return null
+            val cmd = input.readUnsignedByte()
+            input.readUnsignedByte() // RSV
+            val atyp = input.readUnsignedByte()
+
+            if (cmd != 0x01) {
+                return Socks5ConnectRequest(cmd = cmd, targetHost = "", targetPort = 0, errorCode = 0x07)
+            }
+
+            val targetHost = when (atyp) {
+                0x01 -> {
+                    val addr = ByteArray(4)
+                    input.readFully(addr)
+                    InetAddress.getByAddress(addr).hostAddress ?: ""
+                }
+                0x03 -> {
+                    val len = input.readUnsignedByte()
+                    val domainBytes = ByteArray(len)
+                    input.readFully(domainBytes)
+                    String(domainBytes, StandardCharsets.UTF_8)
+                }
+                0x04 -> {
+                    val addr = ByteArray(16)
+                    input.readFully(addr)
+                    InetAddress.getByAddress(addr).hostAddress ?: ""
+                }
+                else -> return Socks5ConnectRequest(cmd = cmd, targetHost = "", targetPort = 0, errorCode = 0x08)
+            }
+            val targetPort = input.readUnsignedShort()
+            if (targetHost.isBlank() || targetPort !in 1..65535) {
+                return Socks5ConnectRequest(cmd = cmd, targetHost = targetHost, targetPort = targetPort, errorCode = 0x04)
+            }
+            return Socks5ConnectRequest(cmd = cmd, targetHost = targetHost, targetPort = targetPort, errorCode = 0)
+        }
     }
 
     private fun isValidSniHostname(host: String): Boolean {

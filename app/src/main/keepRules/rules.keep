@@ -6,3 +6,14 @@
 -dontwarn com.sun.jna.**
 -keep class libv2ray.** { *; }
 -keep class go.** { *; }
+
+# kotlinx.serialization
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keep,includedescriptorclasses class com.aerotunnel.app.data.**$$serializer { *; }
+-keepclassmembers class com.aerotunnel.app.data.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.aerotunnel.app.data.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

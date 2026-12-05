@@ -1,12 +1,15 @@
 package com.aerotunnel.app.data
 
+import com.aerotunnel.app.vpn.XrayConfigBuilder
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import libv2ray.Libv2ray
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import kotlin.system.measureTimeMillis
 
 data class AeroServer(
@@ -179,5 +182,28 @@ object AeroServerRepository {
                     }
                 }
             }.getOrDefault(-1L)
+        }
+
+    suspend fun measureServerPing(server: AeroServer): Long =
+        withContext(Dispatchers.IO) {
+            val proto = server.protocol.trim().uppercase(Locale.US)
+            val isUdpProbe = proto in setOf("WIREGUARD", "HYSTERIA2", "XRAY_JSON") ||
+                server.network.equals("kcp", ignoreCase = true)
+            if (isUdpProbe) {
+                val cfg = runCatching {
+                    XrayConfigBuilder.buildXrayConfigJson(server = server, enableTunInbound = false)
+                }.getOrNull()
+                if (!cfg.isNullOrBlank()) {
+                    val delay = withTimeoutOrNull(4500L) {
+                        runCatching {
+                            Libv2ray.measureOutboundDelay(cfg, "https://cp.cloudflare.com/generate_204")
+                        }.getOrNull()
+                    }
+                    if (delay != null && delay > 0L) {
+                        return@withContext delay
+                    }
+                }
+            }
+            measureServerPing(server.host, server.port)
         }
 }

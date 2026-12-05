@@ -3,11 +3,49 @@ package com.aerotunnel.app.vpn
 import com.aerotunnel.app.data.AeroProfile
 import com.aerotunnel.app.data.AeroServer
 import com.aerotunnel.app.data.PureJsonParser
+import com.aerotunnel.app.data.TypedAeroServer
+import com.aerotunnel.app.data.toAeroServer
 import java.util.Locale
 
 object XrayConfigBuilder {
 
     private val ALLOWED_XRAY_NETWORKS = setOf("tcp", "raw", "ws", "httpupgrade", "xhttp", "grpc", "kcp")
+
+    fun buildXrayConfigJson(
+        server: TypedAeroServer,
+        socksPort: Int = 10808,
+        httpPort: Int = 10809,
+        dnsPrimary: String = "1.1.1.1",
+        sniOverride: String = "",
+        dnsSecondary: String = "1.0.0.1",
+        dnsMode: String = "UDP",
+        enableTunInbound: Boolean = false,
+        tunMtu: Int = 1400,
+        bypassLan: Boolean = true,
+        enableTlsFragment: Boolean = false,
+        firewallBlockedDomains: List<String> = emptyList(),
+        firewallBlockedIps: List<String> = emptyList(),
+        localUpstreamSocksPort: Int? = null,
+        localUpstreamHttpPort: Int? = null,
+        localInspectorMode: Boolean = false
+    ): String = buildXrayConfigJson(
+        server = server.toAeroServer(),
+        socksPort = socksPort,
+        httpPort = httpPort,
+        dnsPrimary = dnsPrimary,
+        sniOverride = sniOverride,
+        dnsSecondary = dnsSecondary,
+        dnsMode = dnsMode,
+        enableTunInbound = enableTunInbound,
+        tunMtu = tunMtu,
+        bypassLan = bypassLan,
+        enableTlsFragment = enableTlsFragment,
+        firewallBlockedDomains = firewallBlockedDomains,
+        firewallBlockedIps = firewallBlockedIps,
+        localUpstreamSocksPort = localUpstreamSocksPort,
+        localUpstreamHttpPort = localUpstreamHttpPort,
+        localInspectorMode = localInspectorMode
+    )
 
     fun buildXrayConfigJson(
         server: AeroServer,

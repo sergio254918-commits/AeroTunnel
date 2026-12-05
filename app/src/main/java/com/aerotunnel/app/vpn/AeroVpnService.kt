@@ -21,12 +21,15 @@ import com.aerotunnel.app.MainActivity
 import com.aerotunnel.app.R
 import com.aerotunnel.app.data.AeroPrefs
 import com.aerotunnel.app.data.AeroServer
+import com.aerotunnel.app.data.AeroVpnLaunchStore
+import com.aerotunnel.app.data.toAeroServer
 import com.aerotunnel.app.inspector.AeroFirewallEngine
 import com.aerotunnel.app.inspector.AeroPacketParser
 import com.aerotunnel.app.inspector.AeroPacketTapBridge
 import com.aerotunnel.app.inspector.AeroPcapOverIpServer
 import com.aerotunnel.app.inspector.AeroPcapWriter
 import com.aerotunnel.app.inspector.AeroTrafficRepository
+import com.aerotunnel.app.network.AeroHttpProxyUtils
 import com.aerotunnel.app.network.AeroRelayPool
 import com.aerotunnel.app.network.NetworkTools
 import kotlinx.coroutines.CoroutineScope
@@ -52,15 +55,14 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import libv2ray.ProcessFinder
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -179,120 +181,51 @@ class AeroVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
-                val server = AeroServer(
-                    name = intent.getStringExtra(EXTRA_SERVER_NAME) ?: "",
-                    host = intent.getStringExtra(EXTRA_SERVER_HOST) ?: "",
-                    port = intent.getIntExtra(EXTRA_SERVER_PORT, 443),
-                    protocol = intent.getStringExtra(EXTRA_PROTOCOL) ?: "DIRECT",
-                    username = intent.getStringExtra(EXTRA_USERNAME) ?: "",
-                    password = intent.getStringExtra(EXTRA_PASSWORD) ?: "",
-                    uuid = intent.getStringExtra(EXTRA_UUID) ?: "",
-                    alterId = intent.getIntExtra(EXTRA_ALTER_ID, 0),
-                    security = intent.getStringExtra(EXTRA_SECURITY) ?: "auto",
-                    network = intent.getStringExtra(EXTRA_NETWORK) ?: "ws",
-                    path = intent.getStringExtra(EXTRA_PATH) ?: "/vmess",
-                    grpcMode = intent.getStringExtra(EXTRA_GRPC_MODE) ?: "gun",
-                    tls = intent.getBooleanExtra(EXTRA_TLS, true),
-                    sni = intent.getStringExtra(EXTRA_SERVER_SNI) ?: "",
-                    allowInsecure = intent.getBooleanExtra(EXTRA_ALLOW_INSECURE, false),
-                    wgPrivateKey = intent.getStringExtra(EXTRA_WG_PRIVATE_KEY) ?: "",
-                    wgPublicKey = intent.getStringExtra(EXTRA_WG_PUBLIC_KEY) ?: "",
-                    wgAddress = intent.getStringExtra(EXTRA_WG_ADDRESS) ?: "10.66.66.2/32",
-                    nsDomain = intent.getStringExtra(EXTRA_NS_DOMAIN) ?: "",
-                    dnsPublicKey = intent.getStringExtra(EXTRA_DNS_PUBLIC_KEY) ?: "",
-                    ovpnConfig = intent.getStringExtra(EXTRA_OVPN_CONFIG) ?: "",
-                    realityPublicKey = intent.getStringExtra(EXTRA_REALITY_PBK) ?: "",
-                    realityShortId = intent.getStringExtra(EXTRA_REALITY_SID) ?: "",
-                    realityFingerprint = intent.getStringExtra(EXTRA_REALITY_FP) ?: "chrome",
-                    flow = intent.getStringExtra(EXTRA_FLOW) ?: "",
-                    obfsType = intent.getStringExtra(EXTRA_OBFS_TYPE) ?: "",
-                    obfsPassword = intent.getStringExtra(EXTRA_OBFS_PWD) ?: "",
-                    portHopping = intent.getStringExtra(EXTRA_PORT_HOPPING) ?: "",
-                    upMbps = intent.getIntExtra(EXTRA_UP_MBPS, 100),
-                    downMbps = intent.getIntExtra(EXTRA_DOWN_MBPS, 100),
-                    alpn = intent.getStringExtra(EXTRA_ALPN) ?: "h3",
-                    remoteProxyHost = intent.getStringExtra(EXTRA_REMOTE_PROXY_HOST) ?: "",
-                    remoteProxyPort = intent.getIntExtra(EXTRA_REMOTE_PROXY_PORT, 8080),
-                    remoteProxyUser = intent.getStringExtra(EXTRA_REMOTE_PROXY_USER) ?: "",
-                    remoteProxyPass = intent.getStringExtra(EXTRA_REMOTE_PROXY_PASS) ?: "",
-                    sshPrivateKey = intent.getStringExtra(EXTRA_SSH_PRIVATE_KEY) ?: "",
-                    sshCompression = intent.getBooleanExtra(EXTRA_SSH_COMPRESSION, false),
-                    udpgwPort = intent.getIntExtra(EXTRA_UDPGW_PORT, 7300),
-                    httpHostHeader = intent.getStringExtra(EXTRA_HTTP_HOST_HEADER) ?: "",
-                    realitySpiderX = intent.getStringExtra(EXTRA_REALITY_SPX) ?: "",
-                    muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false),
-                    muxConcurrency = intent.getIntExtra(EXTRA_MUX_CONCURRENCY, 8),
-                    customXrayJson = intent.getStringExtra(EXTRA_CUSTOM_XRAY_JSON) ?: ""
-                )
-                val tunnelMethod = intent.getStringExtra(EXTRA_TUNNEL_METHOD) ?: "SSH"
-                val ecosystem = intent.getStringExtra(EXTRA_ECOSYSTEM) ?: "SSH"
-                val connectionMode = intent.getStringExtra(EXTRA_CONNECTION_MODE) ?: "SSH_DIRECT"
-                val payload = intent.getStringExtra(EXTRA_PAYLOAD) ?: ""
-                val customDns = intent.getBooleanExtra(EXTRA_CUSTOM_DNS, true)
-                val sniHost = intent.getStringExtra(EXTRA_SNI_HOST) ?: "cdn.aerotunnel.net"
-                val dnsPrimary = intent.getStringExtra(EXTRA_DNS_PRIMARY) ?: "1.1.1.1"
-                val dnsSecondary = intent.getStringExtra(EXTRA_DNS_SECONDARY) ?: "1.0.0.1"
-                val autoReconnect = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true)
-                val udpForwarding = intent.getBooleanExtra(EXTRA_UDP_FORWARDING, true)
-                val wakeLock = intent.getBooleanExtra(EXTRA_WAKE_LOCK, false)
-
-                val profileRemoteProxyHost = intent.getStringExtra(EXTRA_PROFILE_PROXY_HOST) ?: ""
-                val profileRemoteProxyPort = intent.getIntExtra(EXTRA_PROFILE_PROXY_PORT, 8080)
-                val profileRemoteProxyUser = intent.getStringExtra(EXTRA_PROFILE_PROXY_USER) ?: ""
-                val profileRemoteProxyPass = intent.getStringExtra(EXTRA_PROFILE_PROXY_PASS) ?: ""
-                val enablePayload = intent.getBooleanExtra(EXTRA_ENABLE_PAYLOAD, true)
-                val enableSslSni = intent.getBooleanExtra(EXTRA_ENABLE_SSL_SNI, false)
-                val enableRemoteProxy = intent.getBooleanExtra(EXTRA_ENABLE_REMOTE_PROXY, false)
-                val enableTlsFragment = intent.getBooleanExtra(EXTRA_ENABLE_TLS_FRAGMENT, false)
-                val enableIpv6 = intent.getBooleanExtra(EXTRA_ENABLE_IPV6, false)
-                val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
-                val mtu = intent.getIntExtra(EXTRA_MTU, 1400).coerceIn(1200, 1500)
-                val dnsMode = intent.getStringExtra(EXTRA_DNS_MODE) ?: "UDP"
-                val splitTunnelMode = intent.getStringExtra(EXTRA_SPLIT_TUNNEL_MODE) ?: "ALL"
-                val splitTunnelPackages = intent.getStringArrayListExtra(EXTRA_SPLIT_TUNNEL_PACKAGES)
-                    ?.toList().orEmpty()
-                val enablePacketInspector = intent.getBooleanExtra(EXTRA_ENABLE_PACKET_INSPECTOR, true)
-                val enableFirewall = intent.getBooleanExtra(EXTRA_ENABLE_FIREWALL, false)
-                val enableAdBlocklist = intent.getBooleanExtra(EXTRA_ENABLE_ADBLOCK, false)
-                val recordPcap = intent.getBooleanExtra(EXTRA_RECORD_PCAP, false)
-                val pcapOverIpEnabled = intent.getBooleanExtra(EXTRA_PCAP_OVER_IP_ENABLED, false)
-                val pcapOverIpPort = intent.getIntExtra(EXTRA_PCAP_OVER_IP_PORT, 1234).coerceIn(1024, 65535)
-                val maskSensitiveLogs = intent.getBooleanExtra(EXTRA_MASK_SENSITIVE_LOGS, false)
-
+                val launchId = intent.getStringExtra(EXTRA_LAUNCH_ID)
+                val launchCfg = AeroVpnLaunchStore.loadLaunchConfig(this, launchId)
+                if (launchCfg == null) {
+                    val msg = "✗ Configuración de túnel no encontrada o dañada al iniciar VpnService."
+                    _vpnState.value = _vpnState.value.copy(isConnected = false, isConnecting = false, lastError = msg)
+                    _vpnLogs.tryEmit(msg)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val server = launchCfg.server.toAeroServer()
+                val effProxy = launchCfg.effectiveProxy
                 val config = TunnelConnectConfig(
                     server = server,
-                    tunnelMethod = tunnelMethod,
-                    ecosystem = ecosystem,
-                    connectionMode = connectionMode,
-                    payload = payload,
-                    customDns = customDns,
-                    sniHost = sniHost,
-                    dnsPrimary = dnsPrimary,
-                    dnsSecondary = dnsSecondary,
-                    autoReconnect = autoReconnect,
-                    udpForwarding = udpForwarding,
-                    wakeLock = wakeLock,
-                    effectiveProxyHost = profileRemoteProxyHost.ifBlank { server.remoteProxyHost },
-                    effectiveProxyPort = if (profileRemoteProxyHost.isNotBlank()) profileRemoteProxyPort else server.remoteProxyPort,
-                    effectiveProxyUser = profileRemoteProxyUser.ifBlank { server.remoteProxyUser },
-                    effectiveProxyPass = profileRemoteProxyPass.ifBlank { server.remoteProxyPass },
-                    enablePayload = enablePayload,
-                    enableSslSni = enableSslSni,
-                    enableRemoteProxy = enableRemoteProxy,
-                    enableTlsFragment = enableTlsFragment,
-                    enableIpv6 = enableIpv6,
-                    bypassLan = bypassLan,
-                    mtu = mtu,
-                    dnsMode = dnsMode,
-                    splitTunnelMode = splitTunnelMode,
-                    splitTunnelPackages = splitTunnelPackages,
-                    enablePacketInspector = enablePacketInspector,
-                    enableFirewall = enableFirewall,
-                    enableAdBlocklist = enableAdBlocklist,
-                    recordPcap = recordPcap,
-                    pcapOverIpEnabled = pcapOverIpEnabled,
-                    pcapOverIpPort = pcapOverIpPort,
-                    maskSensitiveLogs = maskSensitiveLogs
+                    tunnelMethod = launchCfg.tunnelMethod,
+                    ecosystem = launchCfg.ecosystem,
+                    connectionMode = launchCfg.connectionMode,
+                    payload = launchCfg.payload,
+                    customDns = launchCfg.customDns,
+                    sniHost = launchCfg.sniHost,
+                    dnsPrimary = launchCfg.dnsPrimary,
+                    dnsSecondary = launchCfg.dnsSecondary,
+                    autoReconnect = launchCfg.autoReconnect,
+                    udpForwarding = launchCfg.udpForwarding,
+                    wakeLock = launchCfg.wakeLock,
+                    effectiveProxyHost = effProxy.host.ifBlank { server.remoteProxyHost },
+                    effectiveProxyPort = if (effProxy.host.isNotBlank()) effProxy.port else server.remoteProxyPort,
+                    effectiveProxyUser = effProxy.user.ifBlank { server.remoteProxyUser },
+                    effectiveProxyPass = effProxy.pass.ifBlank { server.remoteProxyPass },
+                    enablePayload = launchCfg.enablePayload,
+                    enableSslSni = launchCfg.enableSslSni,
+                    enableRemoteProxy = launchCfg.enableRemoteProxy,
+                    enableTlsFragment = launchCfg.enableTlsFragment,
+                    enableIpv6 = launchCfg.enableIpv6,
+                    bypassLan = launchCfg.bypassLan,
+                    mtu = launchCfg.mtu.coerceIn(1200, 1500),
+                    dnsMode = launchCfg.dnsMode,
+                    splitTunnelMode = launchCfg.splitTunnelMode,
+                    splitTunnelPackages = launchCfg.splitTunnelPackages,
+                    enablePacketInspector = launchCfg.enablePacketInspector,
+                    enableFirewall = launchCfg.enableFirewall,
+                    enableAdBlocklist = launchCfg.enableAdBlocklist,
+                    recordPcap = launchCfg.recordPcap,
+                    pcapOverIpEnabled = launchCfg.pcapOverIpEnabled,
+                    pcapOverIpPort = launchCfg.pcapOverIpPort.coerceIn(1024, 65535),
+                    maskSensitiveLogs = launchCfg.maskSensitiveLogs
                 )
                 startVpnTunnel(config)
                 return START_NOT_STICKY
@@ -1079,10 +1012,34 @@ class AeroVpnService : VpnService() {
         else -> String.format(Locale.US, "%.1f KB/s", max(0.0, bytesPerSec / 1024.0))
     }
 
+    private fun ensureXrayGeoAssets(configJson: String) {
+        val neededAssets = buildList {
+            if (configJson.contains("geoip:", ignoreCase = true)) {
+                add("geoip.dat")
+                add("geoip-only-cn-private.dat")
+            }
+            if (configJson.contains("geosite:", ignoreCase = true)) {
+                add("geosite.dat")
+            }
+        }
+        for (assetName in neededAssets) {
+            val destFile = File(filesDir, assetName)
+            if (destFile.exists() && destFile.length() > 0L) continue
+            runCatching {
+                assets.open(assetName).use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+            }
+        }
+    }
+
     private fun startXrayCoreWithTun(configJson: String, tunFd: Int): Boolean {
         stopXrayCore()
         return runCatching {
             runCatching { go.Seq.setContext(applicationContext) }
+            ensureXrayGeoAssets(configJson)
             Libv2ray.initCoreEnv(filesDir.absolutePath, "")
             val coreVer = runCatching { Libv2ray.checkVersionX() }.getOrNull()
             if (!coreVer.isNullOrBlank()) {
@@ -1341,7 +1298,7 @@ class AeroVpnService : VpnService() {
                     delay(if (useDelay) 250L else 35L)
                 }
             }
-            val proxyHdr = readHttpHeaderBytes(activeSock.getInputStream())
+            val proxyHdr = AeroHttpProxyUtils.readHttpHeaderBytes(activeSock.getInputStream())
                 ?: error("Sin respuesta HTTP del proxy $serverHost:$serverPort")
             val status = String(proxyHdr.bytes, 0, proxyHdr.headerEndIndex, Charsets.ISO_8859_1)
                 .lineSequence().firstOrNull().orEmpty()
@@ -1380,7 +1337,7 @@ class AeroVpnService : VpnService() {
         val clientIn = client.getInputStream()
         val clientOut = client.getOutputStream()
 
-        val headerData = readHttpHeaderBytes(clientIn) ?: return
+        val headerData = AeroHttpProxyUtils.readHttpHeaderBytes(clientIn) ?: return
         val headerText = String(headerData.bytes, 0, headerData.headerEndIndex, Charsets.ISO_8859_1)
         val lines = headerText.split("\r\n")
         val requestLine = lines.firstOrNull()?.trim() ?: return
@@ -1396,7 +1353,7 @@ class AeroVpnService : VpnService() {
         var upstream: Socket? = null
         try {
             if (method == "CONNECT") {
-                val (targetHost, targetPort) = parseHostPort(target, 443)
+                val (targetHost, targetPort) = AeroHttpProxyUtils.parseHostPort(target, 443)
                 val activeUpstream = openTunnelUpstreamSocket(
                     serverHost = serverHost,
                     serverPort = serverPort,
@@ -1437,7 +1394,7 @@ class AeroVpnService : VpnService() {
                 val hostHeader = lines.drop(1)
                     .firstOrNull { it.startsWith("Host:", ignoreCase = true) }
                     ?.substringAfter(":")?.trim()
-                val (targetHost, targetPort, requestPath) = parseHttpTarget(target, hostHeader)
+                val (targetHost, targetPort, requestPath) = AeroHttpProxyUtils.parseHttpTarget(target, hostHeader)
                 if (targetHost.isBlank()) return
 
                 val rebuilt = buildString {
@@ -1561,72 +1518,6 @@ class AeroVpnService : VpnService() {
         }
     }
 
-    private data class HeaderReadResult(
-        val bytes: ByteArray,
-        val headerEndIndex: Int,
-        val bodyStartOffset: Int
-    )
-
-    private fun readHttpHeaderBytes(input: InputStream): HeaderReadResult? {
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(2048)
-        while (out.size() < 32 * 1024) {
-            val read = try {
-                input.read(buf)
-            } catch (_: Exception) {
-                return null
-            }
-            if (read <= 0) return null
-            out.write(buf, 0, read)
-            val current = out.toByteArray()
-            for (i in 0..current.size - 4) {
-                if (current[i] == '\r'.code.toByte() &&
-                    current[i + 1] == '\n'.code.toByte() &&
-                    current[i + 2] == '\r'.code.toByte() &&
-                    current[i + 3] == '\n'.code.toByte()
-                ) {
-                    return HeaderReadResult(current, i, i + 4)
-                }
-            }
-        }
-        return null
-    }
-
-    private fun parseHostPort(authority: String, defaultPort: Int): Pair<String, Int> {
-        val clean = authority.trim()
-        return if (clean.startsWith("[")) {
-            val endBracket = clean.indexOf(']')
-            val host = if (endBracket > 0) clean.substring(1, endBracket) else clean
-            val port = clean.substringAfter("]:", "").toIntOrNull() ?: defaultPort
-            host to port.coerceIn(1, 65535)
-        } else {
-            val host = clean.substringBefore(":")
-            val port = clean.substringAfter(":", "").toIntOrNull() ?: defaultPort
-            host to port.coerceIn(1, 65535)
-        }
-    }
-
-    private fun parseHttpTarget(target: String, hostHeader: String?): Triple<String, Int, String> {
-        return if (target.startsWith("http://", ignoreCase = true) ||
-            target.startsWith("https://", ignoreCase = true)
-        ) {
-            val uri = runCatching { URI(target) }.getOrNull()
-            val host = uri?.host ?: hostHeader?.substringBefore(":") ?: ""
-            val defaultPort = if (target.startsWith("https://", ignoreCase = true)) 443 else 80
-            val port = if (uri != null && uri.port > 0) uri.port else defaultPort
-            val rawPath = buildString {
-                append(uri?.rawPath?.ifEmpty { "/" } ?: "/")
-                if (!uri?.rawQuery.isNullOrEmpty()) {
-                    append("?").append(uri?.rawQuery)
-                }
-            }
-            Triple(host, port, rawPath)
-        } else {
-            val (host, port) = parseHostPort(hostHeader ?: "", 80)
-            Triple(host, port, target.ifBlank { "/" })
-        }
-    }
-
     private data class HandshakeResult(
         val success: Boolean,
         val pingMs: Long,
@@ -1725,6 +1616,7 @@ class AeroVpnService : VpnService() {
     private fun cleanupTunnelResources(unregisterWatcher: Boolean = true) {
         if (unregisterWatcher) {
             unregisterNetworkWatcher()
+            AeroVpnLaunchStore.clearLaunchConfig(this)
         }
         packetTapBridge?.stop()
         packetTapBridge = null
@@ -1853,7 +1745,7 @@ class AeroVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.icono_globo_marca)
+            .setSmallIcon(R.drawable.ic_stat_aerotunnel)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
@@ -1866,85 +1758,7 @@ class AeroVpnService : VpnService() {
     companion object {
         const val ACTION_CONNECT = "com.aerotunnel.app.action.CONNECT"
         const val ACTION_DISCONNECT = "com.aerotunnel.app.action.DISCONNECT"
-
-        const val EXTRA_SERVER_NAME = "extra_server_name"
-        const val EXTRA_SERVER_HOST = "extra_server_host"
-        const val EXTRA_SERVER_PORT = "extra_server_port"
-        const val EXTRA_TUNNEL_METHOD = "extra_tunnel_method"
-        const val EXTRA_ECOSYSTEM = "extra_ecosystem"
-        const val EXTRA_CONNECTION_MODE = "extra_connection_mode"
-        const val EXTRA_PAYLOAD = "extra_payload"
-        const val EXTRA_CUSTOM_DNS = "extra_custom_dns"
-        const val EXTRA_SNI_HOST = "extra_sni_host"
-        const val EXTRA_DNS_PRIMARY = "extra_dns_primary"
-        const val EXTRA_DNS_SECONDARY = "extra_dns_secondary"
-        const val EXTRA_AUTO_RECONNECT = "extra_auto_reconnect"
-        const val EXTRA_UDP_FORWARDING = "extra_udp_forwarding"
-        const val EXTRA_WAKE_LOCK = "extra_wake_lock"
-
-        const val EXTRA_PROTOCOL = "extra_protocol"
-        const val EXTRA_USERNAME = "extra_username"
-        const val EXTRA_PASSWORD = "extra_password"
-        const val EXTRA_UUID = "extra_uuid"
-        const val EXTRA_ALTER_ID = "extra_alter_id"
-        const val EXTRA_SECURITY = "extra_security"
-        const val EXTRA_NETWORK = "extra_network"
-        const val EXTRA_PATH = "extra_path"
-        const val EXTRA_GRPC_MODE = "extra_grpc_mode"
-        const val EXTRA_TLS = "extra_tls"
-        const val EXTRA_SERVER_SNI = "extra_server_sni"
-        const val EXTRA_ALLOW_INSECURE = "extra_allow_insecure"
-        const val EXTRA_WG_PRIVATE_KEY = "extra_wg_private_key"
-        const val EXTRA_WG_PUBLIC_KEY = "extra_wg_public_key"
-        const val EXTRA_WG_ADDRESS = "extra_wg_address"
-        const val EXTRA_NS_DOMAIN = "extra_ns_domain"
-        const val EXTRA_DNS_PUBLIC_KEY = "extra_dns_public_key"
-        const val EXTRA_OVPN_CONFIG = "extra_ovpn_config"
-        const val EXTRA_REALITY_PBK = "extra_reality_pbk"
-        const val EXTRA_REALITY_SID = "extra_reality_sid"
-        const val EXTRA_REALITY_FP = "extra_reality_fp"
-        const val EXTRA_FLOW = "extra_flow"
-        const val EXTRA_OBFS_TYPE = "extra_obfs_type"
-        const val EXTRA_OBFS_PWD = "extra_obfs_pwd"
-        const val EXTRA_PORT_HOPPING = "extra_port_hopping"
-        const val EXTRA_UP_MBPS = "extra_up_mbps"
-        const val EXTRA_DOWN_MBPS = "extra_down_mbps"
-        const val EXTRA_ALPN = "extra_alpn"
-
-        const val EXTRA_REMOTE_PROXY_HOST = "extra_remote_proxy_host"
-        const val EXTRA_REMOTE_PROXY_PORT = "extra_remote_proxy_port"
-        const val EXTRA_REMOTE_PROXY_USER = "extra_remote_proxy_user"
-        const val EXTRA_REMOTE_PROXY_PASS = "extra_remote_proxy_pass"
-        const val EXTRA_SSH_PRIVATE_KEY = "extra_ssh_private_key"
-        const val EXTRA_SSH_COMPRESSION = "extra_ssh_compression"
-        const val EXTRA_UDPGW_PORT = "extra_udpgw_port"
-        const val EXTRA_HTTP_HOST_HEADER = "extra_http_host_header"
-        const val EXTRA_REALITY_SPX = "extra_reality_spx"
-        const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
-        const val EXTRA_MUX_CONCURRENCY = "extra_mux_concurrency"
-        const val EXTRA_CUSTOM_XRAY_JSON = "extra_custom_xray_json"
-
-        const val EXTRA_PROFILE_PROXY_HOST = "extra_profile_proxy_host"
-        const val EXTRA_PROFILE_PROXY_PORT = "extra_profile_proxy_port"
-        const val EXTRA_PROFILE_PROXY_USER = "extra_profile_proxy_user"
-        const val EXTRA_PROFILE_PROXY_PASS = "extra_profile_proxy_pass"
-        const val EXTRA_ENABLE_PAYLOAD = "extra_enable_payload"
-        const val EXTRA_ENABLE_SSL_SNI = "extra_enable_ssl_sni"
-        const val EXTRA_ENABLE_REMOTE_PROXY = "extra_enable_remote_proxy"
-        const val EXTRA_ENABLE_TLS_FRAGMENT = "extra_enable_tls_fragment"
-        const val EXTRA_ENABLE_IPV6 = "extra_enable_ipv6"
-        const val EXTRA_BYPASS_LAN = "extra_bypass_lan"
-        const val EXTRA_MTU = "extra_mtu"
-        const val EXTRA_DNS_MODE = "extra_dns_mode"
-        const val EXTRA_SPLIT_TUNNEL_MODE = "extra_split_tunnel_mode"
-        const val EXTRA_SPLIT_TUNNEL_PACKAGES = "extra_split_tunnel_packages"
-        const val EXTRA_ENABLE_PACKET_INSPECTOR = "extra_enable_packet_inspector"
-        const val EXTRA_ENABLE_FIREWALL = "extra_enable_firewall"
-        const val EXTRA_ENABLE_ADBLOCK = "extra_enable_adblock"
-        const val EXTRA_RECORD_PCAP = "extra_record_pcap"
-        const val EXTRA_PCAP_OVER_IP_ENABLED = "extra_pcap_over_ip_enabled"
-        const val EXTRA_PCAP_OVER_IP_PORT = "extra_pcap_over_ip_port"
-        const val EXTRA_MASK_SENSITIVE_LOGS = "extra_mask_sensitive_logs"
+        const val EXTRA_LAUNCH_ID = "extra_launch_id"
 
         private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
         private const val XRAY_SOCKS_PORT = 10808

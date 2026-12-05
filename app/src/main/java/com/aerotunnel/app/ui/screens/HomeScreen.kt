@@ -1599,7 +1599,7 @@ fun AeroServerSelectorDialog(
                                 scope.launch {
                                     val measured = servers.map { srv ->
                                         async {
-                                            srv.id to AeroServerRepository.measureServerPing(srv.host, srv.port)
+                                            srv.id to AeroServerRepository.measureServerPing(srv)
                                         }
                                     }.awaitAll().toMap()
                                     pingResults = measured

@@ -397,7 +397,7 @@ object NetworkTools {
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
 
-            val headerData = readHttpHeaderBytes(clientIn) ?: return
+            val headerData = AeroHttpProxyUtils.readHttpHeaderBytes(clientIn) ?: return
             val headerEndIdx = headerData.headerEndIndex
             val headerText = String(headerData.bytes, 0, headerEndIdx, Charsets.ISO_8859_1)
             val lines = headerText.split("\r\n")
@@ -427,9 +427,9 @@ object NetworkTools {
                 ?.substringAfter(":")?.trim()
 
             val targetHostForCheck = if (method == "CONNECT") {
-                parseHostPort(target, 443).first
+                AeroHttpProxyUtils.parseHostPort(target, 443).first
             } else {
-                parseHttpTarget(target, hostHeader).first
+                AeroHttpProxyUtils.parseHttpTarget(target, hostHeader).first
             }
             if (isForbiddenProxyTarget(targetHostForCheck)) {
                 runCatching {
@@ -473,7 +473,7 @@ object NetworkTools {
                     upOut.flush()
                     relayBidirectional(client, sock)
                 } else if (method == "CONNECT") {
-                    val (host, port) = parseHostPort(target, 443)
+                    val (host, port) = AeroHttpProxyUtils.parseHostPort(target, 443)
                     val sock = Socket().also {
                         upstream = it
                         activeSockets.add(it)
@@ -495,7 +495,7 @@ object NetworkTools {
 
                     relayBidirectional(client, sock)
                 } else {
-                    val (host, port, requestPath) = parseHttpTarget(target, hostHeader)
+                    val (host, port, requestPath) = AeroHttpProxyUtils.parseHttpTarget(target, hostHeader)
                     if (host.isBlank()) return
 
                     val sock = Socket().also {
@@ -549,11 +549,11 @@ object NetworkTools {
 
             try {
                 val job1 = launch(AeroRelayPool.dispatcher) {
-                    copyStream(clientIn, upOut)
+                    AeroHttpProxyUtils.copyStream(clientIn, upOut)
                     runCatching { upstream.shutdownOutput() }
                 }
                 val job2 = launch(AeroRelayPool.dispatcher) {
-                    copyStream(upIn, clientOut)
+                    AeroHttpProxyUtils.copyStream(upIn, clientOut)
                     runCatching { client.shutdownOutput() }
                 }
                 job1.join()
@@ -561,94 +561,6 @@ object NetworkTools {
             } catch (_: RejectedExecutionException) {
                 runCatching { upstream.close() }
                 runCatching { client.close() }
-            }
-        }
-
-        private fun copyStream(input: InputStream, output: OutputStream) {
-            val buffer = ByteArray(16 * 1024)
-            try {
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
-                    output.flush()
-                }
-            } catch (_: Exception) {
-                // Socket cerrado al finalizar la sesión
-            }
-        }
-
-        private data class HeaderReadResult(
-            val bytes: ByteArray,
-            val headerEndIndex: Int,
-            val bodyStartOffset: Int
-        )
-
-        private fun readHttpHeaderBytes(input: InputStream): HeaderReadResult? {
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(2048)
-            while (out.size() < 32 * 1024) {
-                val read = try {
-                    input.read(buf)
-                } catch (_: Exception) {
-                    return null
-                }
-                if (read <= 0) return null
-                out.write(buf, 0, read)
-                val current = out.toByteArray()
-                val crlfIdx = indexOfCrlfCrlf(current)
-                if (crlfIdx >= 0) {
-                    return HeaderReadResult(current, crlfIdx, crlfIdx + 4)
-                }
-            }
-            return null
-        }
-
-        private fun indexOfCrlfCrlf(data: ByteArray): Int {
-            for (i in 0..data.size - 4) {
-                if (data[i] == '\r'.code.toByte() &&
-                    data[i + 1] == '\n'.code.toByte() &&
-                    data[i + 2] == '\r'.code.toByte() &&
-                    data[i + 3] == '\n'.code.toByte()
-                ) {
-                    return i
-                }
-            }
-            return -1
-        }
-
-        private fun parseHostPort(authority: String, defaultPort: Int): Pair<String, Int> {
-            val clean = authority.trim()
-            return if (clean.startsWith("[")) {
-                val endBracket = clean.indexOf(']')
-                val host = if (endBracket > 0) clean.substring(1, endBracket) else clean
-                val port = clean.substringAfter("]:", "").toIntOrNull() ?: defaultPort
-                host to port.coerceIn(1, 65535)
-            } else {
-                val host = clean.substringBefore(":")
-                val port = clean.substringAfter(":", "").toIntOrNull() ?: defaultPort
-                host to port.coerceIn(1, 65535)
-            }
-        }
-
-        private fun parseHttpTarget(target: String, hostHeader: String?): Triple<String, Int, String> {
-            return if (target.startsWith("http://", ignoreCase = true) ||
-                target.startsWith("https://", ignoreCase = true)
-            ) {
-                val uri = runCatching { URI(target) }.getOrNull()
-                val host = uri?.host ?: hostHeader?.substringBefore(":") ?: ""
-                val defaultPort = if (target.startsWith("https://", ignoreCase = true)) 443 else 80
-                val port = if (uri != null && uri.port > 0) uri.port else defaultPort
-                val rawPath = buildString {
-                    append(uri?.rawPath?.ifEmpty { "/" } ?: "/")
-                    if (!uri?.rawQuery.isNullOrEmpty()) {
-                        append("?").append(uri?.rawQuery)
-                    }
-                }
-                Triple(host, port, rawPath)
-            } else {
-                val (host, port) = parseHostPort(hostHeader ?: "", 80)
-                Triple(host, port, target.ifBlank { "/" })
             }
         }
     }
