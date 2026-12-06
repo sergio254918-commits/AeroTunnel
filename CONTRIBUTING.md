@@ -9,17 +9,17 @@ Gracias por revisar o contribuir a **AeroTunnel Pro** (`com.aerotunnel.app`).
 
 ### Windows (PowerShell / CMD)
 ```powershell
-.\gradlew.bat testDebugUnitTest assembleDebug --no-daemon
+.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 ```
 
 ### Linux / macOS
 ```bash
-./gradlew testDebugUnitTest assembleDebug --no-daemon
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 ```
 
 ## 2. Reglas de Revisión y Parches
 
 Si encuentras un hallazgo en auditoría estática o pruebas de red:
 1. **Propón el parche concreto** (archivo, líneas y cambio mínimo verificable) sin introducir simulaciones ni fallbacks silenciosos.
-2. **Ejecuta siempre la suite unitaria** (`testDebugUnitTest`) antes de abrir PR o compartir tu parche para asegurar 20/20 pruebas en verde.
+2. **Ejecuta siempre la suite unitaria y Lint** (`testDebugUnitTest lintDebug`) antes de abrir PR o compartir tu parche para asegurar todas las pruebas en verde y 0 errores de Lint.
 3. **Nunca subas** `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore` ni archivos `.apk`.

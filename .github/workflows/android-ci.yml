@@ -1,4 +1,4 @@
-name: Android Unit Tests CI
+name: Android CI
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
     branches: [ main ]
 
 jobs:
-  unit-tests:
+  build-and-verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,5 +16,5 @@ jobs:
           distribution: temurin
           java-version: 25
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run JVM Unit Tests and Debug Build
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Run Unit Tests, Lint, Debug/Release APK & AndroidTest Compilation
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease compileDebugAndroidTestKotlin --no-daemon

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="app/src/main/res/drawable/icono_globo_marca.png" alt="AeroTunnel Pro" width="140" />
+  <img src="app/src/main/res/drawable-nodpi/icono_globo_marca.webp" alt="AeroTunnel Pro" width="140" />
 </p>
 
 <h1 align="center">AeroTunnel Pro (<code>com.aerotunnel.app</code>)</h1>
@@ -15,8 +15,8 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
 - **UI:** Jetpack Compose + Material 3 (estética *Aero Glass*)
 - **Motores de Túnel Embebidos:**
   - **`libv2ray.aar` (`Xray-core` / `libgojni.so`):** Compilado para `arm64-v8a`, `armeabi-v7a`, `x86` y `x86_64`.
-  - **`com.github.mwiede:jsch:2.28.8`:** Cliente SSH2 nativo en JVM con servidor local **SOCKS5 RFC 1928** (`127.0.0.1`).
-- **Persistencia y Nube:** `SharedPreferences` (`AeroPrefs`), Firebase Analytics y Cloud Firestore (`firebase-bom:33.9.0`, opcional y con tolerancia a dispositivos sin GMS como Waydroid).
+  - **`com.github.mwiede:jsch:2.28.8`:** Cliente SSH2 nativo en JVM con servidor local **SOCKS5 RFC 1928/1929** autenticado (`127.0.0.1`).
+- **Persistencia y Nube:** `SharedPreferences` (`AeroPrefs` sobre `kotlinx.serialization.json` + `AeroSecretStore` AES-GCM en AndroidKeyStore) y Cloud Firestore opcional (`firebase-bom:33.9.0`, sin `firebase-analytics` ni `AD_ID`, tolerante a dispositivos sin GMS como Waydroid).
 
 ---
 
@@ -54,16 +54,16 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
 
 | Módulo / Archivo | Responsabilidad Técnica |
 | :--- | :--- |
-| `app/src/main/java/com/aerotunnel/app/vpn/AeroVpnService.kt` | Servicio principal `VpnService` (`FOREGROUND_SERVICE_TYPE_SPECIAL_USE`, `vpn_tunnel`). Gestiona `Builder.establish()`, exclusión obligatoria de `com.aerotunnel.app` en Split-Tunneling, ciclo de vida `START_NOT_STICKY`, control de generación de sesiones (`sessionGen`), sondas reales (`verifyRealTunnelDelay` vía `measureDelay`), métricas reales (`queryAllOutboundTrafficStats` / `TrafficStats`) y cierre limpio de sockets/FDs. |
-| `app/src/main/java/com/aerotunnel/app/vpn/SshTunnelManager.kt` | Gestor SSH con `JSch`. Implementa `SocketFactory` con `protectSocket`, TLS + SNI (`upgradeToTls`), inyección de payloads por chunks con `[delay_split]`, `PushbackInputStream` para preservar banners `SSH-2.0-` sin consumirlos, servidor local SOCKS5 RFC 1928 y cierre sincronizado de clientes activos. |
-| `app/src/main/java/com/aerotunnel/app/vpn/XrayConfigBuilder.kt` | Generador dinámico del JSON de `Xray-core`: configura `tun-in`, `socks-in`, `http-in`, `dns-out` (`tcp://...:53` para túneles SSH/HTTP o DoH), reglas de firewall (`blackhole`), bypass LAN por rangos CIDR explícitos (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) y outbounds por protocolo. |
-| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketTapBridge.kt` | Puente `socketpair` (`AF_UNIX`, `SOCK_DGRAM`) entre el descriptor `tun0` y `Xray-core` para inspección de tráfico sin modificar paquetes legítimos, con bloqueo DNS (`NXDOMAIN`), guardia atómica `closed` y `Os.shutdown(SHUT_RDWR)` previo al cierre. |
-| `app/src/main/java/com/aerotunnel/app/inspector/AeroTrafficRepository.kt` | Repositorio en memoria de conexiones capturadas, caché `flowUidCache` por 5-tupla para minimizar llamadas IPC a `ConnectivityManager.getConnectionOwnerUid` y estadísticas por aplicación. |
-| `app/src/main/java/com/aerotunnel/app/inspector/AeroFirewallEngine.kt` | Motor de evaluación de reglas por paquete, dominio e IP y lista de bloqueo. |
-| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketParser.kt` & `AeroPcapAndHarExporter.kt` | Parseo de cabeceras IP/TCP/UDP/DNS/TLS/HTTP, grabación `.pcap` en vivo y exportación `.har`. |
-| `app/src/main/java/com/aerotunnel/app/data/AeroServerRepository.kt`, `AeroServerParser.kt` & `AeroPrefs.kt` | Catálogo local y sincronización Firestore sin nodos demo (`defaultServers = emptyList()`), parser de enlaces (`vmess://`, `vless://`, `trojan://`, `ss://`, `ssh://`, WireGuard `.ini`, Xray JSON) y exportación/importación de perfiles `.arg`. |
-| `app/src/main/java/com/aerotunnel/app/network/NetworkTools.kt` | Expansión de placeholders de payloads (`[crlf]`, `[lfcr]`, `[split]`, `[delay_split]`, `[auth]`, etc.), escáner SNI, cazador de IPs, benchmark DNS, test de velocidad y proxy Wi-Fi local. |
-| `app/src/main/java/com/aerotunnel/app/MainActivity.kt` & `ui/` | Interfaz Compose, solicitud de permisos (`POST_NOTIFICATIONS` en API 33+ y `VpnService.prepare`), selector de modos/nodos, visor de logs en tiempo real e inspector de tráfico. |
+| `app/src/main/java/com/aerotunnel/app/vpn/` (`AeroVpnService.kt`, `XrayCoreManager.kt`, `LocalHttpTunnelProxy.kt`, `VpnNotificationManager.kt`) | Servicio principal `VpnService` (`FOREGROUND_SERVICE_TYPE_SPECIAL_USE`, `SUPPORTS_ALWAYS_ON=true`), ciclo de vida `START_NOT_STICKY`, tokens por sesión para proxies loopback, `registerDefaultNetworkCallback`, sondas reales y cierre limpio de sockets/FDs. |
+| `app/src/main/java/com/aerotunnel/app/vpn/SshTunnelManager.kt` | Gestor SSH con `JSch`. Implementa `SocketFactory` con `protectSocket`, TLS + SNI (`upgradeToTls`), inyección de payloads por chunks con `[delay_split]`, `PushbackInputStream`, servidor local SOCKS5 RFC 1928/1929 con autenticación por sesión y cierre sincronizado. |
+| `app/src/main/java/com/aerotunnel/app/vpn/XrayConfigBuilder.kt` | Generador dinámico del JSON de `Xray-core`: configura `tun-in`, `socks-in`/`http-in` autenticados, `dns-out`, reglas de firewall (`blackhole`), bypass LAN acotado a `tun-in` por CIDR explícitos, Hysteria2 (`quicParams`/`brutal`/`udpHop`), WireGuard (`noKernelTun`/`reserved`) y sanitización de `XRAY_JSON`. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketTapBridge.kt` | Puente `socketpair` (`AF_UNIX`, `SOCK_DGRAM`) entre `tun0` y `Xray-core` para inspección de tráfico, bloqueo DNS (`NXDOMAIN`), rate-limit de logs de bloqueo, guardia atómica `closed` y `Os.shutdown(SHUT_RDWR)` previo al cierre. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroTrafficRepository.kt` | Repositorio en memoria de conexiones capturadas, caché `flowUidCache` por 5-tupla, índice HTTP O(1) y snapshots *dirty-checked*. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroFirewallEngine.kt` | Motor sincronizado de evaluación de reglas por paquete/UID, dominio e IP/CIDR y lista de bloqueo. |
+| `app/src/main/java/com/aerotunnel/app/inspector/AeroPacketParser.kt` & `AeroPcapAndHarExporter.kt` | Parseo IP/TCP/UDP/DNS/TLS/HTTP, grabación `.pcap` acotada con bandera `limitReached` y exportación `.har` con redacción por defecto de cabeceras sensibles. |
+| `app/src/main/java/com/aerotunnel/app/data/` (`AeroServerRepository.kt`, `AeroServerParser.kt`, `AeroPrefs.kt`, `ProtocolConfig.kt`, `AeroVpnLaunchStore.kt`) | Catálogo local, parsers resilientes (`vmess://`, `vless://`, `trojan://`, `hy2://`, `ss://`, `ssh://`, `wg://`, WireGuard `.ini`, Xray JSON), persistencia unificada con `kotlinx.serialization.json` y perfiles `.arg` v5. |
+| `app/src/main/java/com/aerotunnel/app/network/` (`NetworkTools.kt`, `AeroWifiProxyServer.kt`, `PayloadExpander.kt`, `AeroRelayPool.kt`) | Expansor de payloads, pool acotado por `Semaphore(120)`, escáner SNI, cazador de IPs, benchmark DNS, test de velocidad, suscripciones HTTPS validadas y proxy Wi-Fi local endurecido. |
+| `app/src/main/java/com/aerotunnel/app/MainActivity.kt` & `ui/screens/` | Interfaz Compose modular (`HomeScreen`, `ServerSelectorDialog`, `PayloadGeneratorScreen`, `EcosystemsScreen`, `SettingsScreen`, `InspectorScreen` + sub-pestañas, `LogsAndToolsScreens`). |
 
 ---
 
@@ -75,7 +75,7 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
   - `LOCAL_INSPECTOR` (modo monitor local + firewall sin servidor remoto)
 - **Bloqueados explícitamente (sin fallbacks silenciosos):**
   - `OPENVPN`, `HYSTERIA1`, `SLOWUDP`: rechazados con mensaje de error claro porque `libv2ray.aar` + `JSch` no los soportan nativamente.
-  - `SSH_SLOWDNS`: exige el binario nativo `libdnstt.so` en `nativeLibraryDir`; si no está presente, detiene el intento con error explícito.
+  - `SSH_SLOWDNS`: rechazado explícitamente mientras no se integre un cliente nativo `dnstt` empaquetado.
 
 ---
 
@@ -86,12 +86,13 @@ El plugin `google-services` se aplica de forma condicional solo si existe `app/g
 
 **Linux / macOS:**
 ```bash
-./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 ```
 **Windows (PowerShell / CMD):**
 ```powershell
-.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease --no-daemon
+.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 ```
+- **Opcional (APK más liviana sin `geoip.dat`/`geosite.dat`):** agrega `-PstripXrayGeoAssets=true` si no usas reglas `geoip:`/`geosite:` en `XRAY_JSON` personalizado.
 - **APK Release firmada:** `app/build/outputs/apk/release/app-release.apk` (copiada en raíz como `AeroTunnel-Pro-v1.0.apk`)
 - **APK Debug:** `app/build/outputs/apk/debug/app-debug.apk`
 
