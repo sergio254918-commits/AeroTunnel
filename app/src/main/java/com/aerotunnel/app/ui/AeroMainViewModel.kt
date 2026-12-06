@@ -13,9 +13,7 @@ import com.aerotunnel.app.data.AeroServerRepository
 import com.aerotunnel.app.data.AeroVpnLaunchStore
 import com.aerotunnel.app.data.FirewallRule
 import com.aerotunnel.app.data.FirewallRuleType
-import com.aerotunnel.app.data.RemoteProxyConfig
 import com.aerotunnel.app.data.VpnLaunchConfig
-import com.aerotunnel.app.data.toTypedServer
 import com.aerotunnel.app.inspector.AeroFirewallEngine
 import com.aerotunnel.app.inspector.AeroPcapOverIpServer
 import com.aerotunnel.app.inspector.AeroPcapWriter
@@ -30,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -44,6 +43,8 @@ enum class AeroSubScreen {
 }
 
 data class AeroUiState(
+    val isInitializing: Boolean = false,
+    val isImportedLocked: Boolean = false,
     val selectedTab: AeroTab = AeroTab.INICIO,
     val activeSubScreen: AeroSubScreen = AeroSubScreen.NONE,
     val showServerSelector: Boolean = false,
@@ -74,7 +75,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     private val prefs = AeroPrefs(application)
     private var debouncePersistJob: Job? = null
 
-    private val _uiState = MutableStateFlow(loadInitialUiState())
+    private val _uiState = MutableStateFlow(AeroUiState(isInitializing = true))
     val uiState: StateFlow<AeroUiState> = _uiState.asStateFlow()
 
     init {
@@ -84,17 +85,32 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                AeroTrafficRepository.initAppResolver(getApplication())
+            val loadedLocal = withContext(Dispatchers.IO) {
+                loadInitialPersistedState()
             }
-            refreshInstalledApps()
-        }
-        viewModelScope.launch {
-            val loaded = AeroServerRepository.syncServersFromFirestore { msg -> addLog(msg) }
-            if (loaded.isNotEmpty()) {
+            AeroFirewallEngine.configure(
+                firewallEnabled = loadedLocal.profile.enableFirewall,
+                adBlocklistEnabled = loadedLocal.profile.enableAdBlocklist,
+                newRules = loadedLocal.firewallRules
+            )
+            _uiState.update { cur ->
+                val mergedLogs = (loadedLocal.initialLogs + cur.logs).takeLast(500)
+                cur.copy(
+                    isInitializing = false,
+                    isImportedLocked = loadedLocal.isImportedLocked,
+                    remoteServers = loadedLocal.remoteServers,
+                    customServers = loadedLocal.customServers,
+                    profile = loadedLocal.profile,
+                    firewallRules = loadedLocal.firewallRules,
+                    logs = mergedLogs
+                )
+            }
+
+            val loadedRemote = AeroServerRepository.syncServersFromFirestore { msg -> addLog(msg) }
+            if (loadedRemote.isNotEmpty()) {
                 _uiState.update { state ->
                     val previousId = state.servers.getOrNull(state.profile.serverIndex)?.id
-                    val combined = (loaded + state.customServers).distinctBy { it.id }
+                    val combined = (loadedRemote + state.customServers).distinctBy { it.id }
                     val newIndex = when {
                         combined.isEmpty() -> 0
                         previousId != null -> combined.indexOfFirst { it.id == previousId }
@@ -102,35 +118,44 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                         else -> state.profile.serverIndex.coerceIn(0, combined.lastIndex)
                     }
                     state.copy(
-                        remoteServers = loaded,
+                        remoteServers = loadedRemote,
                         profile = state.profile.copy(serverIndex = newIndex)
                     )
                 }
             }
         }
         viewModelScope.launch {
-            val s = _uiState.value
-            AeroFirewallEngine.configure(
-                firewallEnabled = s.profile.enableFirewall,
-                adBlocklistEnabled = s.profile.enableAdBlocklist,
-                newRules = s.firewallRules
-            )
+            withContext(Dispatchers.IO) {
+                AeroTrafficRepository.initAppResolver(getApplication())
+            }
+            refreshInstalledApps()
         }
     }
 
-    private fun loadInitialUiState(): AeroUiState {
+    private data class LoadedPersistedState(
+        val remoteServers: List<AeroServer>,
+        val customServers: List<AeroServer>,
+        val profile: AeroProfile,
+        val firewallRules: List<FirewallRule>,
+        val isImportedLocked: Boolean,
+        val initialLogs: List<String>
+    )
+
+    private fun loadInitialPersistedState(): LoadedPersistedState {
         val savedProfile = prefs.loadProfile()
         val custom = prefs.loadCustomServers()
         val rules = prefs.loadFirewallRules()
+        val importedLocked = prefs.isImportedProfileLocked() || savedProfile.isLocked
         val combined = (AeroServerRepository.defaultServers + custom).distinctBy { it.id }
         val boundedIndex = if (combined.isEmpty()) 0 else savedProfile.serverIndex.coerceIn(0, combined.lastIndex)
         val effectiveProfile = savedProfile.copy(serverIndex = boundedIndex)
-        return AeroUiState(
+        return LoadedPersistedState(
             remoteServers = AeroServerRepository.defaultServers,
             customServers = custom,
             profile = effectiveProfile,
             firewallRules = rules,
-            logs = listOf(
+            isImportedLocked = importedLocked,
+            initialLogs = listOf(
                 "[SISTEMA] AeroTunnel Pro inicializado [OK]",
                 "[SISTEMA] Perfil .arg cargado (${effectiveProfile.ecosystem} / ${effectiveProfile.connectionMode}) [OK]"
             )
@@ -206,14 +231,17 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         pm.getInstalledApplications(0)
                     }
-                    apps.filter { it.packageName != appCtx.packageName }
+                    val uidMappings = HashMap<String, Int>(apps.size)
+                    val items = apps.filter { it.packageName != appCtx.packageName }
                         .map { info ->
                             val label = runCatching { pm.getApplicationLabel(info).toString() }
                                 .getOrDefault(info.packageName)
-                            AeroFirewallEngine.setPackageUidMapping(info.packageName, info.uid)
+                            uidMappings[info.packageName] = info.uid
                             InstalledAppItem(label = label, packageName = info.packageName, uid = info.uid)
                         }
                         .sortedBy { it.label.lowercase(Locale.getDefault()) }
+                    AeroFirewallEngine.setPackageUidMappings(uidMappings)
+                    items
                 }.getOrDefault(emptyList())
             }
             _uiState.update { it.copy(installedApps = loaded) }
@@ -222,6 +250,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
     fun selectServer(idx: Int): AeroServer? {
         val state = _uiState.value
+        if (!canModifyServer(state.profile)) return null
         val combined = state.servers
         if (combined.isEmpty()) return null
         val safeIdx = idx.coerceIn(0, combined.lastIndex)
@@ -239,6 +268,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
     fun cycleServer(): AeroServer? {
         val state = _uiState.value
+        if (!canModifyServer(state.profile)) return null
         val combined = state.servers
         if (combined.isEmpty()) return null
         val nextIdx = (state.profile.serverIndex + 1) % combined.size
@@ -246,14 +276,14 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun addCustomServer(newSrv: AeroServer): AeroServer {
-        _uiState.update { state ->
+        val nextState = _uiState.updateAndGet { state ->
             val updatedCustom = state.customServers + newSrv
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
-            val nextIdx = combined.indexOfFirst { it.id == newSrv.id }.coerceAtLeast(0)
-            val nextProfile = syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), newSrv)
-            viewModelScope.launch(Dispatchers.IO) {
-                prefs.saveCustomServers(updatedCustom)
-                prefs.saveProfile(nextProfile)
+            val nextProfile = if (canModifyServer(state.profile)) {
+                val nextIdx = combined.indexOfFirst { it.id == newSrv.id }.coerceAtLeast(0)
+                syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), newSrv)
+            } else {
+                state.profile
             }
             state.copy(
                 customServers = updatedCustom,
@@ -261,32 +291,36 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                 profile = nextProfile
             )
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.saveCustomServers(nextState.customServers)
+            prefs.saveProfile(nextState.profile)
+        }
         return newSrv
     }
 
     fun importBatchServers(newList: List<AeroServer>, selectFirst: Boolean = true) {
         if (newList.isEmpty()) return
-        _uiState.update { state ->
+        val nextState = _uiState.updateAndGet { state ->
             val existingMap = state.customServers.associateBy { it.id }.toMutableMap()
             newList.forEach { existingMap[it.id] = it }
             val updatedCustom = existingMap.values.toList()
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
-            val nextProfile = if (selectFirst) {
+            val nextProfile = if (selectFirst && canModifyServer(state.profile)) {
                 val first = newList.first()
                 val nextIdx = combined.indexOfFirst { it.id == first.id }.coerceAtLeast(0)
                 syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), first)
             } else {
                 state.profile
             }
-            viewModelScope.launch(Dispatchers.IO) {
-                prefs.saveCustomServers(updatedCustom)
-                prefs.saveProfile(nextProfile)
-            }
             state.copy(
                 customServers = updatedCustom,
                 showServerSelector = false,
                 profile = nextProfile
             )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.saveCustomServers(nextState.customServers)
+            prefs.saveProfile(nextState.profile)
         }
         addLog("[Nodos] ${newList.size} nodo(s) guardados en catálogo local [OK]")
         val insecureCount = newList.count { it.allowInsecure }
@@ -296,25 +330,78 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteCustomServer(toDelete: AeroServer) {
-        _uiState.update { state ->
+        val nextState = _uiState.updateAndGet { state ->
             val updatedCustom = state.customServers.filterNot { it.id == toDelete.id }
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
             val boundedIdx = if (combined.isEmpty()) 0 else state.profile.serverIndex.coerceIn(0, combined.lastIndex)
             val nextProfile = state.profile.copy(serverIndex = boundedIdx)
-            viewModelScope.launch(Dispatchers.IO) {
-                prefs.saveCustomServers(updatedCustom)
-                prefs.saveProfile(nextProfile)
-            }
             state.copy(
                 customServers = updatedCustom,
                 profile = nextProfile
             )
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.saveCustomServers(nextState.customServers)
+            prefs.saveProfile(nextState.profile)
+        }
         addLog("[Nodos] Nodo eliminado: ${toDelete.name}")
     }
 
-    fun applyCleanIp(cleanIp: String) {
+    fun updatePayload(generated: String): Boolean {
         val state = _uiState.value
+        if (!canModifyPayload(state.profile)) return false
+        updateProfile { it.copy(payload = generated, enablePayload = true) }
+        return true
+    }
+
+    fun updateProxyAndSni(
+        pHost: String,
+        pPort: Int,
+        pUser: String,
+        pPass: String,
+        newSni: String
+    ): Boolean {
+        val current = _uiState.value.profile
+        val allowProxy = canModifyProxy(current)
+        val allowSni = canModifySni(current)
+        if (!allowProxy && !allowSni) return false
+        updateProfile { p ->
+            p.copy(
+                remoteProxyHost = if (allowProxy) pHost else p.remoteProxyHost,
+                remoteProxyPort = if (allowProxy) pPort else p.remoteProxyPort,
+                remoteProxyUser = if (allowProxy) pUser else p.remoteProxyUser,
+                remoteProxyPass = if (allowProxy) pPass else p.remoteProxyPass,
+                sniHost = if (allowSni) newSni else p.sniHost
+            )
+        }
+        return true
+    }
+
+    fun applySniHost(newSni: String): Boolean {
+        val state = _uiState.value
+        if (!canModifySni(state.profile)) return false
+        val canEditPayload = canModifyPayload(state.profile)
+        updateProfile { cur ->
+            val updatedPayload = if (canEditPayload) {
+                if (cur.payload.contains("Host:", ignoreCase = true)) {
+                    cur.payload.replace(
+                        Regex("Host:\\s*[^\\r\\n\\[]+", RegexOption.IGNORE_CASE),
+                        "Host: $newSni"
+                    )
+                } else {
+                    "CONNECT [host_port] HTTP/1.1[crlf]\nHost: $newSni[crlf]\nConnection: Keep-Alive[crlf][crlf]"
+                }
+            } else {
+                cur.payload
+            }
+            cur.copy(sniHost = newSni, payload = updatedPayload)
+        }
+        return true
+    }
+
+    fun applyCleanIp(cleanIp: String): Boolean {
+        val state = _uiState.value
+        if (!canModifyServer(state.profile)) return false
         val currentSrv = state.activeServer
         val existingIdx = state.servers.indexOfFirst { it.host == cleanIp }
         if (existingIdx >= 0 && (currentSrv == null || currentSrv.protocol.equals("DIRECT", ignoreCase = true))) {
@@ -338,19 +425,56 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                     flagBotHex = 0xFF089E45
                 )
             }
-            _uiState.update { cur ->
+            val nextState = _uiState.updateAndGet { cur ->
                 val updatedCustom = cur.customServers + cleanNode
                 val combined = (cur.remoteServers + updatedCustom).distinctBy { it.id }
                 val idx = combined.indexOfFirst { it.id == cleanNode.id }.coerceAtLeast(0)
                 val nextProfile = cur.profile.copy(serverIndex = idx)
-                viewModelScope.launch(Dispatchers.IO) {
-                    prefs.saveCustomServers(updatedCustom)
-                    prefs.saveProfile(nextProfile)
-                }
                 cur.copy(customServers = updatedCustom, profile = nextProfile)
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                prefs.saveCustomServers(nextState.customServers)
+                prefs.saveProfile(nextState.profile)
             }
         }
         addLog("[Cazador de IP] Servidor activo actualizado a $cleanIp [OK]")
+        return true
+    }
+
+    fun toggleLockProfile(locked: Boolean): Boolean {
+        val state = _uiState.value
+        if (isProfileLockReadOnly(state.profile, state.isImportedLocked)) return false
+        updateProfile { p -> p.copy(isLocked = locked) }
+        return true
+    }
+
+    fun toggleGranularLock(lockField: String, enabled: Boolean): Boolean {
+        val state = _uiState.value
+        if (isProfileLockReadOnly(state.profile, state.isImportedLocked)) return false
+        updateProfile { p ->
+            when (lockField) {
+                "payload" -> p.copy(lockPayload = enabled)
+                "server" -> p.copy(lockServer = enabled)
+                "proxy" -> p.copy(lockProxy = enabled)
+                "sni" -> p.copy(lockSni = enabled)
+                else -> p
+            }
+        }
+        return true
+    }
+
+    fun updateExpiryDate(exp: String): Boolean {
+        val state = _uiState.value
+        if (isProfileLockReadOnly(state.profile, state.isImportedLocked)) return false
+        updateProfile(debounced = true) { p -> p.copy(expiryDate = exp) }
+        return true
+    }
+
+    fun updateAuthorNote(note: String): Boolean {
+        val state = _uiState.value
+        if (isProfileLockReadOnly(state.profile, state.isImportedLocked)) return false
+        updateProfile(debounced = true) { p -> p.copy(authorNote = note) }
+        return true
     }
 
     fun applyImportedProfile(imported: AeroProfile, sourceLabel: String): Boolean {
@@ -358,8 +482,9 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             addLog("[Perfil .arg] Rechazado: el perfil expiró el ${imported.expiryDate}")
             return false
         }
-        _uiState.update { state ->
-            val emb = imported.embeddedServer
+        val importedHasLock = imported.hasAnyLock()
+        val emb = imported.embeddedServer
+        val nextState = _uiState.updateAndGet { state ->
             val updatedCustom = if (emb != null) {
                 state.customServers.filterNot { it.id == emb.id } + emb
             } else {
@@ -372,17 +497,23 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                 if (combined.isEmpty()) 0 else imported.serverIndex.coerceIn(0, combined.lastIndex)
             }
             val nextProfile = imported.copy(serverIndex = nextIdx, embeddedServer = null)
-            viewModelScope.launch(Dispatchers.IO) {
-                if (emb != null) {
-                    prefs.saveCustomServers(updatedCustom)
-                }
-                prefs.saveProfile(nextProfile)
-            }
-            AeroFirewallEngine.configure(nextProfile.enableFirewall, nextProfile.enableAdBlocklist, state.firewallRules)
             state.copy(
+                isImportedLocked = importedHasLock,
                 customServers = updatedCustom,
                 profile = nextProfile
             )
+        }
+        AeroFirewallEngine.configure(
+            nextState.profile.enableFirewall,
+            nextState.profile.enableAdBlocklist,
+            nextState.firewallRules
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            if (emb != null) {
+                prefs.saveCustomServers(nextState.customServers)
+            }
+            prefs.setImportedProfileLocked(importedHasLock)
+            prefs.saveProfile(nextState.profile)
         }
         addLog("[Perfil .arg] Importado ($sourceLabel: ${imported.ecosystem} / ${imported.connectionMode}) [OK]")
         if (imported.authorNote.isNotBlank()) {
@@ -395,13 +526,15 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun resetLockedProfile() {
-        _uiState.update { state ->
+        var customChanged = false
+        val nextState = _uiState.updateAndGet { state ->
             val lockedServerId = if (state.profile.isLocked || state.profile.lockServer) {
                 state.activeServer?.id
             } else {
                 null
             }
             val updatedCustom = if (lockedServerId != null && lockedServerId in state.customServerIds) {
+                customChanged = true
                 state.customServers.filterNot { it.id == lockedServerId }
             } else {
                 state.customServers
@@ -423,14 +556,18 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
                 remoteProxyPass = "",
                 sniHost = "cdn.aerotunnel.net"
             )
-            viewModelScope.launch(Dispatchers.IO) {
-                if (updatedCustom !== state.customServers) {
-                    prefs.saveCustomServers(updatedCustom)
-                }
-                prefs.resetProfileToDefaults()
-                prefs.saveProfile(nextProfile)
+            state.copy(
+                isImportedLocked = false,
+                customServers = updatedCustom,
+                profile = nextProfile
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (customChanged) {
+                prefs.saveCustomServers(nextState.customServers)
             }
-            state.copy(customServers = updatedCustom, profile = nextProfile)
+            prefs.resetProfileToDefaults()
+            prefs.saveProfile(nextState.profile)
         }
         addLog("[Perfil .arg] Perfil bloqueado restablecido a valores por defecto [OK]")
     }
@@ -474,23 +611,31 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun toggleFirewallRule(ruleId: String) {
-        _uiState.update { state ->
+        val nextState = _uiState.updateAndGet { state ->
             val next = state.firewallRules.map {
                 if (it.id == ruleId) it.copy(enabled = !it.enabled) else it
             }
-            AeroFirewallEngine.configure(state.profile.enableFirewall, state.profile.enableAdBlocklist, next)
-            viewModelScope.launch(Dispatchers.IO) { prefs.saveFirewallRules(next) }
             state.copy(firewallRules = next)
         }
+        AeroFirewallEngine.configure(
+            nextState.profile.enableFirewall,
+            nextState.profile.enableAdBlocklist,
+            nextState.firewallRules
+        )
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveFirewallRules(nextState.firewallRules) }
     }
 
     fun deleteFirewallRule(ruleId: String) {
-        _uiState.update { state ->
+        val nextState = _uiState.updateAndGet { state ->
             val next = state.firewallRules.filterNot { it.id == ruleId }
-            AeroFirewallEngine.configure(state.profile.enableFirewall, state.profile.enableAdBlocklist, next)
-            viewModelScope.launch(Dispatchers.IO) { prefs.saveFirewallRules(next) }
             state.copy(firewallRules = next)
         }
+        AeroFirewallEngine.configure(
+            nextState.profile.enableFirewall,
+            nextState.profile.enableAdBlocklist,
+            nextState.firewallRules
+        )
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveFirewallRules(nextState.firewallRules) }
     }
 
     fun clearKnownSshHosts() {
@@ -498,6 +643,11 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             prefs.clearAll()
         }
         addLog("[SSH TOFU] Huellas de servidores conocidas borradas [OK]")
+    }
+
+    fun buildExportArgJson(): String {
+        val state = _uiState.value
+        return state.profile.copy(embeddedServer = state.activeServer).toArgJson()
     }
 
     fun exportCurrentProfileArg(): Pair<File, String> {
@@ -551,61 +701,28 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
     fun buildLaunchConfig(): VpnLaunchConfig {
         val state = _uiState.value
-        val p = state.profile
-        val srv = state.activeServer ?: AeroServer(
-            id = "local_inspector",
-            name = "Monitor Local PCAPdroid",
-            host = "127.0.0.1",
-            port = 443,
-            protocol = "DIRECT"
-        )
-        val effProxyHost = p.remoteProxyHost.ifBlank { srv.remoteProxyHost }
-        val effProxyPort = if (p.remoteProxyHost.isNotBlank()) p.remoteProxyPort else srv.remoteProxyPort
-        val effProxyUser = p.remoteProxyUser.ifBlank { srv.remoteProxyUser }
-        val effProxyPass = p.remoteProxyPass.ifBlank { srv.remoteProxyPass }
-        return VpnLaunchConfig(
-            server = srv.toTypedServer(),
-            tunnelMethod = p.tunnelMethod,
-            ecosystem = p.ecosystem,
-            connectionMode = p.connectionMode,
-            payload = p.payload,
-            customDns = p.customDns,
-            sniHost = p.sniHost,
-            dnsPrimary = p.dnsPrimary,
-            dnsSecondary = p.dnsSecondary,
-            autoReconnect = p.autoReconnect,
-            udpForwarding = p.udpForwarding,
-            wakeLock = p.wakeLock,
-            effectiveProxy = RemoteProxyConfig(
-                host = effProxyHost,
-                port = effProxyPort,
-                user = effProxyUser,
-                pass = effProxyPass
-            ),
-            enablePayload = p.enablePayload,
-            enableSslSni = p.enableSslSni,
-            enableRemoteProxy = p.enableRemoteProxy,
-            enableTlsFragment = p.enableTlsFragment,
-            enableIpv6 = p.enableIpv6,
-            bypassLan = p.bypassLan,
-            mtu = p.mtu,
-            dnsMode = p.dnsMode,
-            splitTunnelMode = p.splitTunnelMode,
-            splitTunnelPackages = p.splitTunnelPackages,
-            enablePacketInspector = p.enablePacketInspector,
-            enableFirewall = p.enableFirewall,
-            enableAdBlocklist = p.enableAdBlocklist,
-            recordPcap = p.recordPcap,
-            pcapOverIpEnabled = p.pcapOverIpEnabled,
-            pcapOverIpPort = p.pcapOverIpPort,
-            maskSensitiveLogs = p.isLocked || p.lockServer || p.lockProxy || p.lockSni
-        )
+        return AeroVpnLaunchStore.buildLaunchConfig(state.profile, state.activeServer)
     }
 
     fun saveLaunchConfigAndGetId(): String =
         AeroVpnLaunchStore.saveLaunchConfig(getApplication(), buildLaunchConfig())
 
     companion object {
+        internal fun isProfileLockReadOnly(profile: AeroProfile, isImportedLocked: Boolean): Boolean =
+            profile.isLocked || isImportedLocked
+
+        internal fun canModifyServer(profile: AeroProfile): Boolean =
+            !(profile.isLocked || profile.lockServer)
+
+        internal fun canModifyPayload(profile: AeroProfile): Boolean =
+            !(profile.isLocked || profile.lockPayload)
+
+        internal fun canModifyProxy(profile: AeroProfile): Boolean =
+            !(profile.isLocked || profile.lockProxy)
+
+        internal fun canModifySni(profile: AeroProfile): Boolean =
+            !(profile.isLocked || profile.lockSni)
+
         internal fun appendLogBounded(
             current: List<String>,
             line: String,

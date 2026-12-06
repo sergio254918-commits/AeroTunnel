@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.AeroTunnel" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.AeroTunnel" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/aero_ocean_bg</item>
+        <item name="android:colorBackground">@color/aero_ocean_bg</item>
+        <item name="android:statusBarColor">@color/aero_ocean_bg</item>
+        <item name="android:navigationBarColor">@color/aero_ocean_bg</item>
+    </style>
 </resources>

@@ -34,7 +34,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,7 +71,27 @@ import com.aerotunnel.app.ui.theme.AeroTerminalGreen
 import com.aerotunnel.app.ui.theme.AeroTextPrimary
 import com.aerotunnel.app.ui.theme.AeroTextSecondary
 import com.aerotunnel.app.vpn.AeroVpnService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal fun filterLogLines(logs: List<String>, selectedFilter: String): List<String> {
+    if (selectedFilter == "TODO") return logs
+    return logs.filter { line ->
+        when (selectedFilter) {
+            "VPN" -> line.contains("VPN", true) ||
+                line.contains("TUN", true) ||
+                line.contains("Handshake", true) ||
+                line.contains("Auto-Reconexión", true) ||
+                line.contains("SISTEMA", true)
+            "XRAY" -> line.contains("Xray", true)
+            "SSH" -> line.contains("SSH", true) || line.contains("SlowDNS", true)
+            "FIREWALL" -> line.contains("Firewall", true) || line.contains("AdBlock", true)
+            "PCAP" -> line.contains("PCAP", true) || line.contains("TapBridge", true)
+            else -> true
+        }
+    }
+}
 
 @Composable
 fun LogsScreen(
@@ -84,27 +103,8 @@ fun LogsScreen(
     val listState = rememberLazyListState()
     var selectedFilter by remember { mutableStateOf("TODO") }
 
-    val filteredLogs by remember(selectedFilter) {
-        derivedStateOf {
-            if (selectedFilter == "TODO") {
-                logs.toList()
-            } else {
-                logs.filter { line ->
-                    when (selectedFilter) {
-                        "VPN" -> line.contains("VPN", true) ||
-                            line.contains("TUN", true) ||
-                            line.contains("Handshake", true) ||
-                            line.contains("Auto-Reconexión", true) ||
-                            line.contains("SISTEMA", true)
-                        "XRAY" -> line.contains("Xray", true)
-                        "SSH" -> line.contains("SSH", true) || line.contains("SlowDNS", true)
-                        "FIREWALL" -> line.contains("Firewall", true) || line.contains("AdBlock", true)
-                        "PCAP" -> line.contains("PCAP", true) || line.contains("TapBridge", true)
-                        else -> true
-                    }
-                }
-            }
-        }
+    val filteredLogs = remember(logs, selectedFilter) {
+        filterLogLines(logs, selectedFilter)
     }
 
     LaunchedEffect(filteredLogs.size, filteredLogs.lastOrNull()) {
@@ -806,18 +806,26 @@ private fun AeroNetworkToolDialog(
                         .clickable(enabled = !isRunning) {
                             if (tool.id == "wifi_zone") {
                                 if (proxyRunning) {
-                                    val res = NetworkTools.AeroWifiProxyServer.stop { l ->
-                                        onLog("[Zona Wi-Fi] $l")
+                                    isRunning = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            NetworkTools.AeroWifiProxyServer.stop { l ->
+                                                onLog("[Zona Wi-Fi] $l")
+                                            }
+                                        }
+                                        outputLines = res.lines
+                                        lastResult = res
+                                        isRunning = false
                                     }
-                                    outputLines = res.lines
-                                    lastResult = res
                                 } else {
                                     val port = inputText.substringAfter(":").trim().toIntOrNull()
                                         ?.coerceIn(1024, 65535) ?: 8080
                                     isRunning = true
                                     scope.launch {
-                                        val res = NetworkTools.AeroWifiProxyServer.start(port) { l ->
-                                            onLog("[Zona Wi-Fi] $l")
+                                        val res = withContext(Dispatchers.IO) {
+                                            NetworkTools.AeroWifiProxyServer.start(port) { l ->
+                                                onLog("[Zona Wi-Fi] $l")
+                                            }
                                         }
                                         val ifaceCheck = NetworkTools.inspectWifiZone(":$port")
                                         outputLines = (res.lines + ifaceCheck.lines).distinct()

@@ -3,6 +3,7 @@ package com.aerotunnel.app
 import android.Manifest
 import android.app.Activity
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -134,15 +136,16 @@ private fun AeroTunnelAppContent(
     }
 
     fun launchVpnServiceConnect() {
-        val launchId = vm?.saveLaunchConfigAndGetId() ?: return
-        val intent = Intent(context, AeroVpnService::class.java).apply {
-            action = AeroVpnService.ACTION_CONNECT
-            putExtra(AeroVpnService.EXTRA_LAUNCH_ID, launchId)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val currentVm = vm ?: return
+        scope.launch {
+            val launchId = withContext(Dispatchers.IO) {
+                currentVm.saveLaunchConfigAndGetId()
+            }
+            val intent = Intent(context, AeroVpnService::class.java).apply {
+                action = AeroVpnService.ACTION_CONNECT
+                putExtra(AeroVpnService.EXTRA_LAUNCH_ID, launchId)
+            }
             context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
         }
     }
 
@@ -198,17 +201,21 @@ private fun AeroTunnelAppContent(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null && vm != null) {
-            val payloadJson = vm.exportCurrentProfileArg().second
-            val savedOk = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(payloadJson.toByteArray(Charsets.UTF_8))
-                } != null
-            }.getOrDefault(false)
-            if (savedOk) {
-                vm.addLog("[Perfil .arg] Archivo exportado en almacenamiento del dispositivo [OK]")
-                Toast.makeText(context, "Archivo .arg guardado", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, "No se pudo guardar el archivo .arg", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val savedOk = withContext(Dispatchers.IO) {
+                    val payloadJson = vm.buildExportArgJson()
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(payloadJson.toByteArray(Charsets.UTF_8))
+                        } != null
+                    }.getOrDefault(false)
+                }
+                if (savedOk) {
+                    vm.addLog("[Perfil .arg] Archivo exportado en almacenamiento del dispositivo [OK]")
+                    Toast.makeText(context, "Archivo .arg guardado", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "No se pudo guardar el archivo .arg", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -217,14 +224,18 @@ private fun AeroTunnelAppContent(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val raw = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            val imported = raw?.let { AeroProfile.fromArgJson(it) }
-            if (imported != null) {
-                handleImportedProfile(imported, "archivo")
-            } else {
-                Toast.makeText(context, "El archivo seleccionado no es un perfil .arg válido", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    val raw = runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull()
+                    raw?.let { AeroProfile.fromArgJson(it) }
+                }
+                if (imported != null) {
+                    handleImportedProfile(imported, "archivo")
+                } else {
+                    Toast.makeText(context, "El archivo seleccionado no es un perfil .arg válido", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -313,10 +324,14 @@ private fun AeroTunnelAppContent(
                             initialHost = profile.sniHost,
                             currentPayload = profile.payload,
                             onGeneratePayload = { generated ->
-                                vm?.updateProfile { it.copy(payload = generated, enablePayload = true) }
-                                vm?.addLog("Payload generado y guardado [OK]")
-                                vm?.selectTab(AeroTab.INICIO)
-                                reconnectIfActive("nuevo payload")
+                                val applied = vm?.updatePayload(generated) ?: false
+                                if (applied) {
+                                    vm?.addLog("Payload generado y guardado [OK]")
+                                    vm?.selectTab(AeroTab.INICIO)
+                                    reconnectIfActive("nuevo payload")
+                                } else {
+                                    Toast.makeText(context, "Payload bloqueado por el autor", Toast.LENGTH_SHORT).show()
+                                }
                             },
                             onBack = { vm?.setSubScreen(AeroSubScreen.NONE) },
                             modifier = contentModifier
@@ -481,20 +496,16 @@ private fun AeroTunnelAppContent(
                                         reconnectIfActive("ajuste $flag")
                                     },
                                     onUpdateProxyAndSni = { pHost, pPort, pUser, pPass, newSni ->
-                                        vm?.updateProfile {
-                                            it.copy(
-                                                remoteProxyHost = pHost,
-                                                remoteProxyPort = pPort,
-                                                remoteProxyUser = pUser,
-                                                remoteProxyPass = pPass,
-                                                sniHost = newSni
-                                            )
+                                        val applied = vm?.updateProxyAndSni(pHost, pPort, pUser, pPass, newSni) ?: false
+                                        if (applied) {
+                                            val proxySummary = if (profile.isLocked || profile.lockProxy) "🔒" else "$pHost:$pPort"
+                                            val sniSummary = if (profile.isLocked || profile.lockSni) "🔒" else newSni
+                                            vm?.addLog("[Proxy/SNI] Actualizado ($proxySummary • SNI=$sniSummary) [OK]")
+                                            Toast.makeText(context, "Proxy/SNI aplicado", Toast.LENGTH_SHORT).show()
+                                            reconnectIfActive("Proxy/SNI")
+                                        } else {
+                                            Toast.makeText(context, "Proxy y SNI bloqueados por el autor", Toast.LENGTH_SHORT).show()
                                         }
-                                        val proxySummary = if (profile.isLocked || profile.lockProxy) "🔒" else "$pHost:$pPort"
-                                        val sniSummary = if (profile.isLocked || profile.lockSni) "🔒" else newSni
-                                        vm?.addLog("[Proxy/SNI] Actualizado ($proxySummary • SNI=$sniSummary) [OK]")
-                                        Toast.makeText(context, "Proxy/SNI aplicado", Toast.LENGTH_SHORT).show()
-                                        reconnectIfActive("Proxy/SNI")
                                     },
                                     onOpenMonitorTab = { vm?.selectTab(AeroTab.MONITOR) },
                                     onOpenLogs = { vm?.selectTab(AeroTab.LOGS) },
@@ -596,22 +607,22 @@ private fun AeroTunnelAppContent(
                                     onOpenPayloadGenerator = { openPayloadEditor() },
                                     onToolLog = { line -> vm?.addLog(line) },
                                     onApplyCleanIp = { cleanIp ->
-                                        vm?.applyCleanIp(cleanIp)
-                                        reconnectIfActive("IP limpia $cleanIp")
+                                        val applied = vm?.applyCleanIp(cleanIp) ?: false
+                                        if (applied) {
+                                            reconnectIfActive("IP limpia $cleanIp")
+                                        } else {
+                                            Toast.makeText(context, "Servidor bloqueado por el autor (.arg)", Toast.LENGTH_SHORT).show()
+                                        }
                                     },
                                     onApplySniHost = { newSni ->
-                                        val updatedPayload = if (profile.payload.contains("Host:", ignoreCase = true)) {
-                                            profile.payload.replace(
-                                                Regex("Host:\\s*[^\\r\\n\\[]+", RegexOption.IGNORE_CASE),
-                                                "Host: $newSni"
-                                            )
+                                        val applied = vm?.applySniHost(newSni) ?: false
+                                        if (applied) {
+                                            val sniLog = if (profile.isLocked || profile.lockSni) "🔒" else newSni
+                                            vm?.addLog("[Escáner SNI] SNI aplicado: $sniLog [OK]")
+                                            reconnectIfActive("SNI $sniLog")
                                         } else {
-                                            "CONNECT [host_port] HTTP/1.1[crlf]\nHost: $newSni[crlf]\nConnection: Keep-Alive[crlf][crlf]"
+                                            Toast.makeText(context, "SNI bloqueado por el autor (.arg)", Toast.LENGTH_SHORT).show()
                                         }
-                                        vm?.updateProfile { it.copy(sniHost = newSni, payload = updatedPayload) }
-                                        val sniLog = if (profile.isLocked || profile.lockSni) "🔒" else newSni
-                                        vm?.addLog("[Escáner SNI] SNI aplicado al payload: $sniLog [OK]")
-                                        reconnectIfActive("SNI $sniLog")
                                     },
                                     onApplyDns = { primary, secondary ->
                                         vm?.updateProfile {
@@ -649,6 +660,7 @@ private fun AeroTunnelAppContent(
                                     dnsPrimary = profile.dnsPrimary,
                                     dnsSecondary = profile.dnsSecondary,
                                     isLocked = profile.isLocked,
+                                    isImportedLocked = uiState.isImportedLocked,
                                     lockPayload = profile.lockPayload,
                                     lockServer = profile.lockServer,
                                     lockProxy = profile.lockProxy,
@@ -722,34 +734,38 @@ private fun AeroTunnelAppContent(
                                     },
                                     onRefreshApps = { vm?.refreshInstalledApps() },
                                     onToggleLockProfile = {
-                                        vm?.updateProfile { p -> p.copy(isLocked = it) }
-                                        vm?.addLog("[Perfil .arg v5] Bloqueo AES-256-GCM: ${if (it) "ACTIVO" else "DESACTIVADO"}")
-                                    },
-                                    onToggleGranularLock = { lockField, state ->
-                                        vm?.updateProfile { p ->
-                                            when (lockField) {
-                                                "payload" -> p.copy(lockPayload = state)
-                                                "server" -> p.copy(lockServer = state)
-                                                "proxy" -> p.copy(lockProxy = state)
-                                                "sni" -> p.copy(lockSni = state)
-                                                else -> p
-                                            }
+                                        if (vm?.toggleLockProfile(it) == true) {
+                                            vm.addLog("[Perfil .arg v5] Bloqueo AES-256-GCM: ${if (it) "ACTIVO" else "DESACTIVADO"}")
                                         }
                                     },
+                                    onToggleGranularLock = { lockField, state ->
+                                        vm?.toggleGranularLock(lockField, state)
+                                    },
                                     onExpiryDateChange = { exp ->
-                                        vm?.updateProfile(debounced = true) { p -> p.copy(expiryDate = exp) }
+                                        vm?.updateExpiryDate(exp)
                                     },
                                     onAuthorNoteChange = { note ->
-                                        vm?.updateProfile(debounced = true) { p -> p.copy(authorNote = note) }
+                                        vm?.updateAuthorNote(note)
                                     },
                                     onExportArg = {
-                                        val exported = vm?.exportCurrentProfileArg()
-                                        if (exported != null) {
-                                            val (file, jsonPayload) = exported
-                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            clipboard.setPrimaryClip(ClipData.newPlainText("AeroTunnel .arg", jsonPayload))
-                                            vm.addLog("[Perfil .arg] Exportado en ${file.name} y copiado al portapapeles [OK]")
-                                            Toast.makeText(context, "Perfil .arg exportado y copiado", Toast.LENGTH_SHORT).show()
+                                        val currentVm = vm
+                                        if (currentVm != null) {
+                                            scope.launch {
+                                                val (file, jsonPayload) = withContext(Dispatchers.IO) {
+                                                    currentVm.exportCurrentProfileArg()
+                                                }
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                val clip = ClipData.newPlainText("AeroTunnel .arg", jsonPayload).apply {
+                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                        description.extras = PersistableBundle().apply {
+                                                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                                        }
+                                                    }
+                                                }
+                                                clipboard.setPrimaryClip(clip)
+                                                currentVm.addLog("[Perfil .arg] Exportado en ${file.name} y copiado al portapapeles [OK]")
+                                                Toast.makeText(context, "Perfil .arg exportado y copiado", Toast.LENGTH_SHORT).show()
+                                            }
                                         }
                                     },
                                     onImportArg = {
@@ -759,12 +775,16 @@ private fun AeroTunnelAppContent(
                                             ?.getItemAt(0)
                                             ?.text
                                             ?.toString()
-                                        val imported = (if (!clipText.isNullOrBlank()) AeroProfile.fromArgJson(clipText) else null)
-                                            ?: vm?.tryReadLocalArgFallback()
-                                        if (imported != null) {
-                                            handleImportedProfile(imported, "portapapeles/local")
-                                        } else {
-                                            Toast.makeText(context, "No se encontró perfil .arg para importar", Toast.LENGTH_SHORT).show()
+                                        scope.launch {
+                                            val imported = withContext(Dispatchers.IO) {
+                                                (if (!clipText.isNullOrBlank()) AeroProfile.fromArgJson(clipText) else null)
+                                                    ?: vm?.tryReadLocalArgFallback()
+                                            }
+                                            if (imported != null) {
+                                                handleImportedProfile(imported, "portapapeles/local")
+                                            } else {
+                                                Toast.makeText(context, "No se encontró perfil .arg para importar", Toast.LENGTH_SHORT).show()
+                                            }
                                         }
                                     },
                                     onExportArgFile = {
