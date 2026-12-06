@@ -1,36 +1,25 @@
 package com.aerotunnel.app.vpn
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
-import com.aerotunnel.app.MainActivity
-import com.aerotunnel.app.R
 import com.aerotunnel.app.data.AeroPrefs
 import com.aerotunnel.app.data.AeroServer
 import com.aerotunnel.app.data.AeroVpnLaunchStore
+import com.aerotunnel.app.data.VpnLaunchConfig
 import com.aerotunnel.app.data.toAeroServer
 import com.aerotunnel.app.inspector.AeroFirewallEngine
-import com.aerotunnel.app.inspector.AeroPacketParser
 import com.aerotunnel.app.inspector.AeroPacketTapBridge
 import com.aerotunnel.app.inspector.AeroPcapOverIpServer
 import com.aerotunnel.app.inspector.AeroPcapWriter
 import com.aerotunnel.app.inspector.AeroTrafficRepository
-import com.aerotunnel.app.network.AeroHttpProxyUtils
-import com.aerotunnel.app.network.AeroRelayPool
 import com.aerotunnel.app.network.NetworkTools
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +27,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,26 +39,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import libv2ray.CoreCallbackHandler
-import libv2ray.CoreController
-import libv2ray.Libv2ray
-import libv2ray.ProcessFinder
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 import kotlin.math.max
 import kotlin.system.measureTimeMillis
 
@@ -149,16 +124,24 @@ class AeroVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var packetTapBridge: AeroPacketTapBridge? = null
-    private var localProxyServer: ServerSocket? = null
-    private var localProxyJob: Job? = null
     private var monitorJob: Job? = null
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var wakeLockHandle: PowerManager.WakeLock? = null
-    private var xrayController: CoreController? = null
     private val sshTunnel = SshTunnelManager()
     private val sessionGen = AtomicLong(0L)
-    private val localProxySockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+
+    private val notificationManager by lazy { VpnNotificationManager(this) }
+    private val xrayManager by lazy {
+        XrayCoreManager(
+            appContext = applicationContext,
+            filesDir = filesDir,
+            onLog = { msg -> _vpnLogs.tryEmit(msg) }
+        )
+    }
+    private val localHttpProxy by lazy {
+        LocalHttpTunnelProxy(protectSocket = { sock -> protect(sock) })
+    }
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
@@ -170,64 +153,59 @@ class AeroVpnService : VpnService() {
     @Volatile
     private var userRequestedDisconnect = false
 
+    private fun toTunnelConnectConfig(launchCfg: VpnLaunchConfig): TunnelConnectConfig {
+        val server = launchCfg.server.toAeroServer()
+        val effProxy = launchCfg.effectiveProxy
+        return TunnelConnectConfig(
+            server = server,
+            tunnelMethod = launchCfg.tunnelMethod,
+            ecosystem = launchCfg.ecosystem,
+            connectionMode = launchCfg.connectionMode,
+            payload = launchCfg.payload,
+            customDns = launchCfg.customDns,
+            sniHost = launchCfg.sniHost,
+            dnsPrimary = launchCfg.dnsPrimary,
+            dnsSecondary = launchCfg.dnsSecondary,
+            autoReconnect = launchCfg.autoReconnect,
+            udpForwarding = launchCfg.udpForwarding,
+            wakeLock = launchCfg.wakeLock,
+            effectiveProxyHost = effProxy.host.ifBlank { server.remoteProxyHost },
+            effectiveProxyPort = if (effProxy.host.isNotBlank()) effProxy.port else server.remoteProxyPort,
+            effectiveProxyUser = effProxy.user.ifBlank { server.remoteProxyUser },
+            effectiveProxyPass = effProxy.pass.ifBlank { server.remoteProxyPass },
+            enablePayload = launchCfg.enablePayload,
+            enableSslSni = launchCfg.enableSslSni,
+            enableRemoteProxy = launchCfg.enableRemoteProxy,
+            enableTlsFragment = launchCfg.enableTlsFragment,
+            enableIpv6 = launchCfg.enableIpv6,
+            bypassLan = launchCfg.bypassLan,
+            mtu = launchCfg.mtu.coerceIn(1200, 1500),
+            dnsMode = launchCfg.dnsMode,
+            splitTunnelMode = launchCfg.splitTunnelMode,
+            splitTunnelPackages = launchCfg.splitTunnelPackages,
+            enablePacketInspector = launchCfg.enablePacketInspector,
+            enableFirewall = launchCfg.enableFirewall,
+            enableAdBlocklist = launchCfg.enableAdBlocklist,
+            recordPcap = launchCfg.recordPcap,
+            pcapOverIpEnabled = launchCfg.pcapOverIpEnabled,
+            pcapOverIpPort = launchCfg.pcapOverIpPort.coerceIn(1024, 65535),
+            maskSensitiveLogs = launchCfg.maskSensitiveLogs
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        when (intent.action) {
+        when (intent?.action) {
             ACTION_DISCONNECT -> {
                 requestStopVpnTunnel("Túnel desconectado por el usuario.", stopService = true)
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
                 val launchId = intent.getStringExtra(EXTRA_LAUNCH_ID)
-                val launchCfg = AeroVpnLaunchStore.loadLaunchConfig(this, launchId)
-                if (launchCfg == null) {
-                    val msg = "✗ Configuración de túnel no encontrada o dañada al iniciar VpnService."
-                    _vpnState.value = _vpnState.value.copy(isConnected = false, isConnecting = false, lastError = msg)
-                    _vpnLogs.tryEmit(msg)
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                val server = launchCfg.server.toAeroServer()
-                val effProxy = launchCfg.effectiveProxy
-                val config = TunnelConnectConfig(
-                    server = server,
-                    tunnelMethod = launchCfg.tunnelMethod,
-                    ecosystem = launchCfg.ecosystem,
-                    connectionMode = launchCfg.connectionMode,
-                    payload = launchCfg.payload,
-                    customDns = launchCfg.customDns,
-                    sniHost = launchCfg.sniHost,
-                    dnsPrimary = launchCfg.dnsPrimary,
-                    dnsSecondary = launchCfg.dnsSecondary,
-                    autoReconnect = launchCfg.autoReconnect,
-                    udpForwarding = launchCfg.udpForwarding,
-                    wakeLock = launchCfg.wakeLock,
-                    effectiveProxyHost = effProxy.host.ifBlank { server.remoteProxyHost },
-                    effectiveProxyPort = if (effProxy.host.isNotBlank()) effProxy.port else server.remoteProxyPort,
-                    effectiveProxyUser = effProxy.user.ifBlank { server.remoteProxyUser },
-                    effectiveProxyPass = effProxy.pass.ifBlank { server.remoteProxyPass },
-                    enablePayload = launchCfg.enablePayload,
-                    enableSslSni = launchCfg.enableSslSni,
-                    enableRemoteProxy = launchCfg.enableRemoteProxy,
-                    enableTlsFragment = launchCfg.enableTlsFragment,
-                    enableIpv6 = launchCfg.enableIpv6,
-                    bypassLan = launchCfg.bypassLan,
-                    mtu = launchCfg.mtu.coerceIn(1200, 1500),
-                    dnsMode = launchCfg.dnsMode,
-                    splitTunnelMode = launchCfg.splitTunnelMode,
-                    splitTunnelPackages = launchCfg.splitTunnelPackages,
-                    enablePacketInspector = launchCfg.enablePacketInspector,
-                    enableFirewall = launchCfg.enableFirewall,
-                    enableAdBlocklist = launchCfg.enableAdBlocklist,
-                    recordPcap = launchCfg.recordPcap,
-                    pcapOverIpEnabled = launchCfg.pcapOverIpEnabled,
-                    pcapOverIpPort = launchCfg.pcapOverIpPort.coerceIn(1024, 65535),
-                    maskSensitiveLogs = launchCfg.maskSensitiveLogs
-                )
-                startVpnTunnel(config)
+                startVpnTunnelAsync(launchId = launchId, isAlwaysOn = false)
+                return START_NOT_STICKY
+            }
+            null, SERVICE_INTERFACE -> {
+                startVpnTunnelAsync(launchId = null, isAlwaysOn = true)
                 return START_NOT_STICKY
             }
         }
@@ -235,47 +213,18 @@ class AeroVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun startVpnTunnel(config: TunnelConnectConfig) {
-        val currentGen = sessionGen.incrementAndGet()
-        userRequestedDisconnect = false
-        activeConnectConfig = config
-        reconnectJob?.cancel()
-        reconnectJob = null
-        connectJob?.cancel()
-        connectJob = null
-        monitorJob?.cancel()
-        monitorJob = null
-
-        val isLocalInspectorMode = config.isLocalInspectorMode
-        val effectiveModeLabel = config.effectiveModeLabel
-        val displayEndpoint = config.displayEndpoint
-        val displayName = config.displayName
-
-        _vpnState.value = _vpnState.value.copy(
-            isConnected = false,
-            isConnecting = true,
-            serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else displayName.ifBlank { "Sin nodo" },
-            ecosystem = config.ecosystem,
-            tunnelMethod = config.tunnelMethod,
-            activeModeLabel = effectiveModeLabel,
-            lastError = ""
-        )
-
-        createNotificationChannel()
-        val notification = buildForegroundNotification(
-            title = "AeroTunnel Pro • $effectiveModeLabel",
-            text = if (isLocalInspectorMode) "Inspección de tráfico local y Firewall..."
-            else "Conectando a $displayName ($displayEndpoint)..."
-        )
-        val fgsOk = runCatching {
+    private fun startForegroundCompat(title: String, text: String): Boolean {
+        notificationManager.ensureChannel()
+        val notification = notificationManager.buildForegroundNotification(title = title, text = text)
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
-                    NOTIFICATION_ID,
+                    VpnNotificationManager.NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 )
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                startForeground(VpnNotificationManager.NOTIFICATION_ID, notification)
             }
             true
         }.getOrElse { err ->
@@ -285,9 +234,75 @@ class AeroVpnService : VpnService() {
             stopSelf()
             false
         }
+    }
+
+    private fun startVpnTunnelAsync(launchId: String?, isAlwaysOn: Boolean) {
+        val currentGen = sessionGen.incrementAndGet()
+        userRequestedDisconnect = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        connectJob?.cancel()
+        connectJob = null
+        monitorJob?.cancel()
+        monitorJob = null
+
+        _vpnState.value = _vpnState.value.copy(
+            isConnected = false,
+            isConnecting = true,
+            lastError = ""
+        )
+
+        val fgsOk = startForegroundCompat(
+            title = if (isAlwaysOn) "AeroTunnel Pro • Always-On" else "AeroTunnel Pro",
+            text = if (isAlwaysOn) "Restaurando túnel guardado..." else "Cargando configuración cifrada..."
+        )
         if (!fgsOk) return
 
         connectJob = serviceScope.launch {
+            val launchCfg = if (isAlwaysOn) {
+                AeroVpnLaunchStore.buildFromSavedPrefs(this@AeroVpnService)
+            } else {
+                AeroVpnLaunchStore.loadLaunchConfig(this@AeroVpnService, launchId)
+            }
+            if (sessionGen.get() != currentGen) return@launch
+            if (launchCfg == null) {
+                val msg = if (isAlwaysOn) {
+                    "✗ Always-On VPN: no hay nodo activo válido o el perfil .arg expiró."
+                } else {
+                    "✗ Configuración de túnel no encontrada o dañada al iniciar VpnService."
+                }
+                requestStopVpnTunnel(msg, isError = true, stopService = true)
+                return@launch
+            }
+
+            val config = toTunnelConnectConfig(launchCfg)
+            activeConnectConfig = config
+
+            val isLocalInspectorMode = config.isLocalInspectorMode
+            val effectiveModeLabel = config.effectiveModeLabel
+            val displayEndpoint = config.displayEndpoint
+            val displayName = config.displayName
+
+            _vpnState.value = _vpnState.value.copy(
+                isConnected = false,
+                isConnecting = true,
+                serverName = if (isLocalInspectorMode) "Monitor Local PCAPdroid" else displayName.ifBlank { "Sin nodo" },
+                ecosystem = config.ecosystem,
+                tunnelMethod = config.tunnelMethod,
+                activeModeLabel = effectiveModeLabel,
+                lastError = ""
+            )
+
+            updateNotification(
+                title = "AeroTunnel Pro • $effectiveModeLabel",
+                text = if (isLocalInspectorMode) "Inspección de tráfico local y Firewall..."
+                else "Conectando a $displayName ($displayEndpoint)..."
+            )
+
+            if (isAlwaysOn) {
+                emitLog("[Always-On] Restaurando túnel guardado ($effectiveModeLabel)...")
+            }
+
             establishTunnelSession(config, currentGen, keepNetworkWatcher = false)
         }
     }
@@ -403,6 +418,10 @@ class AeroVpnService : VpnService() {
 
         emitLog("Iniciando motor VpnService ($proto • $ecosystem • $effectiveModeLabel)...")
 
+        if (!isReconnect) {
+            AeroTrafficRepository.clearAll()
+        }
+
         if (wakeLock) {
             acquireWakeLock()
         }
@@ -451,6 +470,8 @@ class AeroVpnService : VpnService() {
         var initialPing = 0L
         var localHttpPort = -1
         var sshSocksPort = -1
+        val sessionLocalAuthUser = "aero"
+        val sessionLocalAuthPass = generateLocalSessionToken()
         val isXrayProto = proto in listOf("VMESS", "VLESS", "TROJAN", "SHADOWSOCKS", "WIREGUARD", "HYSTERIA2", "XRAY_JSON")
         val isSshFamily = proto in listOf("SSH", "SSH_STUNNEL", "SSH_WS", "SSH_SLOWDNS", "SSH_UDP", "NOOBZVPN")
         val effectiveSni = server.sni.ifBlank { sniHost.ifBlank { server.host } }
@@ -547,8 +568,15 @@ class AeroVpnService : VpnService() {
                     )
                     return false
                 }
-                sshSocksPort = sshTunnel.startLocalSocks5Server { msg ->
+                sshSocksPort = sshTunnel.startLocalSocks5Server(
+                    authUser = sessionLocalAuthUser,
+                    authPass = sessionLocalAuthPass
+                ) { msg ->
                     _vpnLogs.tryEmit(msg)
+                }
+                if (sessionGen.get() != currentGen) {
+                    sshTunnel.disconnect()
+                    return false
                 }
                 if (sshSocksPort <= 0) {
                     stopCurrentSession("✗ Error iniciando proxy local SOCKS5 sobre SSH.", isError = true)
@@ -579,7 +607,7 @@ class AeroVpnService : VpnService() {
                 } else {
                     listOf("CONNECT $serverHost:$serverPort HTTP/1.1\r\nHost: $effectiveSni\r\n\r\n")
                 }
-                val (handshakeOk, pingMs, serverBanner) = performHandshake(
+                val (handshakeOk, pingMs, serverBanner) = localHttpProxy.performHandshake(
                     serverHost = useProxyHost,
                     serverPort = useProxyPort,
                     tunnelMethod = effectiveMethod,
@@ -602,6 +630,7 @@ class AeroVpnService : VpnService() {
                 }
                 emitLog("Handshake $effectiveMethod exitoso con $displayProxyEndpoint (${initialPing} ms) [OK]")
                 localHttpPort = startLocalTunnelProxy(
+                    ownerGen = currentGen,
                     serverHost = useProxyHost,
                     serverPort = useProxyPort,
                     tunnelMethod = effectiveMethod,
@@ -610,8 +639,13 @@ class AeroVpnService : VpnService() {
                     useRemoteProxy = enableRemoteProxy && effectiveProxyHost.isNotBlank(),
                     proxyUser = effectiveProxyUser,
                     proxyPass = effectiveProxyPass,
-                    fragmentTls = enableTlsFragment || effectiveMethod == "SSL"
+                    fragmentTls = enableTlsFragment || effectiveMethod == "SSL",
+                    localAuthUser = sessionLocalAuthUser,
+                    localAuthPass = sessionLocalAuthPass
                 )
+                if (sessionGen.get() != currentGen) {
+                    return false
+                }
                 if (localHttpPort <= 0) {
                     stopCurrentSession("✗ No se pudo iniciar el puente proxy HTTP local.", isError = true)
                     return false
@@ -622,7 +656,10 @@ class AeroVpnService : VpnService() {
             emitLog("[PCAPdroid Mode] Modo Inspector Local + Firewall sin servidor remoto [OK]")
         }
 
-        if (sessionGen.get() != currentGen) return false
+        if (sessionGen.get() != currentGen) {
+            if (sshSocksPort > 0) sshTunnel.disconnect()
+            return false
+        }
 
         // Construir interfaz TUN de ruta completa 0.0.0.0/0
         val tunDnsPrimary = effectiveDnsPrimary.takeIf {
@@ -723,7 +760,13 @@ class AeroVpnService : VpnService() {
             firewallBlockedIps = AeroFirewallEngine.getBlockedIps(),
             localUpstreamSocksPort = if (sshSocksPort > 0) sshSocksPort else null,
             localUpstreamHttpPort = if (!isXrayProto && sshSocksPort <= 0 && localHttpPort > 0) localHttpPort else null,
-            localInspectorMode = isLocalInspectorMode
+            localInspectorMode = isLocalInspectorMode,
+            localInboundAuthUser = sessionLocalAuthUser,
+            localInboundAuthPass = sessionLocalAuthPass,
+            localUpstreamSocksUser = if (sshSocksPort > 0) sessionLocalAuthUser else "",
+            localUpstreamSocksPass = if (sshSocksPort > 0) sessionLocalAuthPass else "",
+            localUpstreamHttpUser = if (!isXrayProto && sshSocksPort <= 0 && localHttpPort > 0) sessionLocalAuthUser else "",
+            localUpstreamHttpPass = if (!isXrayProto && sshSocksPort <= 0 && localHttpPort > 0) sessionLocalAuthPass else ""
         )
 
         lifecycleMutex.withLock {
@@ -816,6 +859,8 @@ class AeroVpnService : VpnService() {
             emitLog("[Verificación Real] Tráfico confirmado por túnel $proto (${initialPing} ms) [OK]")
         }
 
+        activeLocalProxyUser = sessionLocalAuthUser
+        activeLocalProxyPass = sessionLocalAuthPass
         activeLocalHttpProxyPort = XRAY_HTTP_PORT
         activeLocalSocksPort = XRAY_SOCKS_PORT
 
@@ -867,7 +912,7 @@ class AeroVpnService : VpnService() {
                 if (!isActive || sessionGen.get() != currentGen) break
                 tick++
 
-                val localHealthy = (xrayController?.isRunning == true) &&
+                val localHealthy = xrayManager.isRunning() &&
                     (!isSshFamily || sshTunnel.isConnected()) &&
                     (!tapActive || packetTapBridge?.isRunning() == true)
                 if (!localHealthy) {
@@ -969,135 +1014,20 @@ class AeroVpnService : VpnService() {
         return true
     }
 
-    private fun verifyRealTunnelDelay(): Long? {
-        val controller = xrayController ?: return null
-        if (!controller.isRunning) return null
-        val probeUrls = listOf(
-            "https://www.google.com/generate_204",
-            "https://cp.cloudflare.com/generate_204"
-        )
-        for (url in probeUrls) {
-            val delayMs = runCatching { controller.measureDelay(url) }.getOrNull()
-            if (delayMs != null && delayMs > 0L) {
-                return delayMs
-            }
-        }
-        return null
-    }
+    private fun verifyRealTunnelDelay(): Long? = xrayManager.verifyRealTunnelDelay()
 
-    private fun queryXrayUpDownBytes(): Pair<Long, Long>? {
-        val controller = xrayController ?: return null
-        if (!controller.isRunning) return null
-        val raw = runCatching { controller.queryAllOutboundTrafficStats() }.getOrNull().orEmpty()
-        if (raw.isBlank()) return null
-        var up = 0L
-        var down = 0L
-        raw.split(";").forEach { item ->
-            val parts = item.trim().split(",")
-            if (parts.size >= 3) {
-                val tag = parts[0].trim()
-                val dir = parts[1].trim().lowercase(Locale.US)
-                val valBytes = parts[2].trim().toLongOrNull() ?: 0L
-                if (tag != "blackhole") {
-                    if (dir == "uplink" || dir == "up") up += valBytes
-                    else if (dir == "downlink" || dir == "down") down += valBytes
-                }
-            }
-        }
-        return up to down
-    }
+    private fun queryXrayUpDownBytes(): Pair<Long, Long>? = xrayManager.queryUpDownBytes()
 
     private fun formatRate(bytesPerSec: Double): String = when {
         bytesPerSec >= 1024 * 1024 -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0))
         else -> String.format(Locale.US, "%.1f KB/s", max(0.0, bytesPerSec / 1024.0))
     }
 
-    private fun ensureXrayGeoAssets(configJson: String) {
-        val neededAssets = buildList {
-            if (configJson.contains("geoip:", ignoreCase = true)) {
-                add("geoip.dat")
-                add("geoip-only-cn-private.dat")
-            }
-            if (configJson.contains("geosite:", ignoreCase = true)) {
-                add("geosite.dat")
-            }
-        }
-        for (assetName in neededAssets) {
-            val destFile = File(filesDir, assetName)
-            if (destFile.exists() && destFile.length() > 0L) continue
-            runCatching {
-                assets.open(assetName).use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output, bufferSize = 32 * 1024)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun startXrayCoreWithTun(configJson: String, tunFd: Int): Boolean {
-        stopXrayCore()
-        return runCatching {
-            runCatching { go.Seq.setContext(applicationContext) }
-            ensureXrayGeoAssets(configJson)
-            Libv2ray.initCoreEnv(filesDir.absolutePath, "")
-            val coreVer = runCatching { Libv2ray.checkVersionX() }.getOrNull()
-            if (!coreVer.isNullOrBlank()) {
-                serviceScope.launch { emitLog("[Xray-core] Motor nativo $coreVer inicializado [OK]") }
-            }
-            val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
-                override fun onEmitStatus(p0: Long, p1: String?): Long {
-                    if (!p1.isNullOrBlank()) {
-                        serviceScope.launch { emitLog("[Xray] $p1") }
-                    }
-                    return 0L
-                }
-
-                override fun shutdown(): Long = 0L
-                override fun startup(): Long = 0L
-            })
-
-            runCatching {
-                controller.registerProcessFinder(object : ProcessFinder {
-                    override fun findProcessByConnection(
-                        network: String?,
-                        srcIp: String?,
-                        srcPort: Long,
-                        dstIp: String?,
-                        dstPort: Long
-                    ): Long {
-                        val proto = if (network.equals("udp", ignoreCase = true)) {
-                            AeroPacketParser.PROTO_UDP
-                        } else {
-                            AeroPacketParser.PROTO_TCP
-                        }
-                        val (uid, _, _) = AeroTrafficRepository.resolveAppOwner(
-                            protocol = proto,
-                            srcIp = srcIp.orEmpty(),
-                            srcPort = srcPort.toInt(),
-                            dstIp = dstIp.orEmpty(),
-                            dstPort = dstPort.toInt()
-                        )
-                        return uid.toLong()
-                    }
-                })
-            }
-
-            controller.startLoop(configJson, tunFd)
-            xrayController = controller
-            controller.isRunning
-        }.onFailure { err ->
-            serviceScope.launch { emitLog("[Xray-core] Error de arranque: ${err.message ?: "config inválida"}") }
-        }.getOrDefault(false)
-    }
+    private fun startXrayCoreWithTun(configJson: String, tunFd: Int): Boolean =
+        xrayManager.startWithTun(configJson, tunFd)
 
     private fun stopXrayCore() {
-        runCatching {
-            if (xrayController?.isRunning == true) {
-                xrayController?.stopLoop()
-            }
-        }
-        xrayController = null
+        xrayManager.stop()
     }
 
     private fun registerNetworkWatcher() {
@@ -1106,14 +1036,11 @@ class AeroVpnService : VpnService() {
         runCatching {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             activeUnderlyingNetworkHandle = cm.activeNetwork?.networkHandle
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
                     if (userRequestedDisconnect) return
                     networkLostDuringSession = true
-                    _vpnLogs.tryEmit("[Auto-Reconexión] Red subyacente perdida; esperando recuperación...")
+                    _vpnLogs.tryEmit("[Auto-Reconexión] Red predeterminada perdida; esperando recuperación...")
                 }
 
                 override fun onAvailable(network: Network) {
@@ -1132,13 +1059,13 @@ class AeroVpnService : VpnService() {
                         (_vpnState.value.isConnected || _vpnState.value.isConnecting)
                     ) {
                         scheduleAutoReconnect(
-                            if (changedNetwork) "Cambio de red detectado" else "Red subyacente recuperada",
+                            if (changedNetwork) "Cambio de red predeterminada detectado" else "Red predeterminada recuperada",
                             sessionGen.get()
                         )
                     }
                 }
             }
-            cm.registerNetworkCallback(req, cb)
+            cm.registerDefaultNetworkCallback(cb)
             networkCallback = cb
         }
     }
@@ -1158,13 +1085,14 @@ class AeroVpnService : VpnService() {
         runCatching {
             measureTimeMillis {
                 Socket().use { s ->
-                    protect(s)
+                    if (!protect(s)) error("VpnService.protect falló para sonda TCP")
                     s.connect(InetSocketAddress(host, port), 2000)
                 }
             }
         }.getOrNull()
 
-    private fun startLocalTunnelProxy(
+    private suspend fun startLocalTunnelProxy(
+        ownerGen: Long,
         serverHost: String,
         serverPort: Int,
         tunnelMethod: String,
@@ -1173,416 +1101,41 @@ class AeroVpnService : VpnService() {
         useRemoteProxy: Boolean,
         proxyUser: String,
         proxyPass: String,
-        fragmentTls: Boolean
+        fragmentTls: Boolean,
+        localAuthUser: String = "",
+        localAuthPass: String = ""
     ): Int {
-        stopLocalTunnelProxy()
         return runCatching {
-            val server = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetAddress.getByName("127.0.0.1").let { InetSocketAddress(it, 0) })
-            }
-            localProxyServer = server
+            val server = localHttpProxy.bindLoopbackSocket()
             val boundPort = server.localPort
-            localProxyJob = serviceScope.launch {
-                while (isActive && !server.isClosed) {
-                    val client = try {
-                        server.accept()
-                    } catch (_: Exception) {
-                        break
-                    }
-                    localProxySockets.add(client)
-                    val launched = AeroRelayPool.tryLaunch(serviceScope) {
-                        try {
-                            runCatching {
-                                handleLocalTunnelClient(
-                                    client = client,
-                                    serverHost = serverHost,
-                                    serverPort = serverPort,
-                                    tunnelMethod = tunnelMethod,
-                                    sniHost = sniHost,
-                                    rawPayload = rawPayload,
-                                    useRemoteProxy = useRemoteProxy,
-                                    proxyUser = proxyUser,
-                                    proxyPass = proxyPass,
-                                    fragmentTls = fragmentTls
-                                )
-                            }
-                        } finally {
-                            localProxySockets.remove(client)
-                            runCatching { client.close() }
-                        }
-                    }
-                    if (launched == null) {
-                        localProxySockets.remove(client)
-                        runCatching { client.close() }
-                    }
+            val proxyConfig = LocalHttpTunnelProxy.Config(
+                serverHost = serverHost,
+                serverPort = serverPort,
+                tunnelMethod = tunnelMethod,
+                sniHost = sniHost,
+                rawPayload = rawPayload,
+                useRemoteProxy = useRemoteProxy,
+                proxyUser = proxyUser,
+                proxyPass = proxyPass,
+                fragmentTls = fragmentTls,
+                localAuthUser = localAuthUser,
+                localAuthPass = localAuthPass
+            )
+            val attached = lifecycleMutex.withLock {
+                if (sessionGen.get() != ownerGen) {
+                    runCatching { server.close() }
+                    false
+                } else {
+                    localHttpProxy.attachAndStart(server, serviceScope, proxyConfig)
+                    true
                 }
             }
-            boundPort
+            if (attached) boundPort else -1
         }.getOrDefault(-1)
     }
 
     private fun stopLocalTunnelProxy() {
-        runCatching { localProxyServer?.close() }
-        localProxyServer = null
-        localProxySockets.forEach { sock -> runCatching { sock.close() } }
-        localProxySockets.clear()
-        localProxyJob?.cancel()
-        localProxyJob = null
-    }
-
-    private suspend fun openTunnelUpstreamSocket(
-        serverHost: String,
-        serverPort: Int,
-        tunnelMethod: String,
-        sniHost: String,
-        rawPayload: String,
-        useRemoteProxy: Boolean,
-        proxyUser: String,
-        proxyPass: String,
-        targetHost: String,
-        targetPort: Int
-    ): Socket {
-        val isCustomProxyNode = useRemoteProxy || serverHost !in DEFAULT_DIRECT_HOSTS
-        val sock = Socket()
-        localProxySockets.add(sock)
-        var wrappedSsl: Socket? = null
-        try {
-            if (!protect(sock)) {
-                error("VpnService.protect falló para socket upstream")
-            }
-            if (!isCustomProxyNode) {
-                sock.connect(InetSocketAddress(targetHost, targetPort), 8000)
-                sock.soTimeout = 0
-                return sock
-            }
-
-            sock.connect(InetSocketAddress(serverHost, serverPort), 5000)
-            sock.soTimeout = 5000
-
-            val activeSock: Socket = if (tunnelMethod.equals("SSL", ignoreCase = true)) {
-                val cleanSni = sniHost.trim().substringBefore(';').trim().ifBlank { serverHost }
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                (sslFactory.createSocket(sock, cleanSni, serverPort, true) as SSLSocket).apply {
-                    wrappedSsl = this
-                    localProxySockets.add(this)
-                    val params = sslParameters
-                    if (cleanSni.isNotBlank() &&
-                        !cleanSni.contains(':') &&
-                        !Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(cleanSni)
-                    ) {
-                        params.serverNames = listOf(SNIHostName(cleanSni))
-                    }
-                    params.endpointIdentificationAlgorithm = "HTTPS"
-                    sslParameters = params
-                    startHandshake()
-                }
-            } else {
-                sock
-            }
-
-            val chunks = NetworkTools.expandPayload(
-                rawPayload = rawPayload,
-                serverHost = targetHost,
-                serverPort = targetPort,
-                sniHost = sniHost,
-                proxyUser = proxyUser,
-                proxyPass = proxyPass
-            )
-            val useDelay = NetworkTools.hasDelaySplit(rawPayload)
-            val upOut = activeSock.getOutputStream()
-            chunks.forEachIndexed { idx, chunk ->
-                upOut.write(chunk.toByteArray(Charsets.ISO_8859_1))
-                upOut.flush()
-                if (idx < chunks.lastIndex) {
-                    delay(if (useDelay) 250L else 35L)
-                }
-            }
-            val proxyHdr = AeroHttpProxyUtils.readHttpHeaderBytes(activeSock.getInputStream())
-                ?: error("Sin respuesta HTTP del proxy $serverHost:$serverPort")
-            val status = String(proxyHdr.bytes, 0, proxyHdr.headerEndIndex, Charsets.ISO_8859_1)
-                .lineSequence().firstOrNull().orEmpty()
-            if (!HTTP_SUCCESS_STATUS_REGEX.containsMatchIn(status)) {
-                error("Proxy upstream rechazó ($status)")
-            }
-            activeSock.soTimeout = 0
-            if (activeSock !== sock) {
-                localProxySockets.remove(sock)
-            }
-            return activeSock
-        } catch (err: Throwable) {
-            wrappedSsl?.let {
-                localProxySockets.remove(it)
-                runCatching { it.close() }
-            }
-            localProxySockets.remove(sock)
-            runCatching { sock.close() }
-            throw err
-        }
-    }
-
-    private suspend fun handleLocalTunnelClient(
-        client: Socket,
-        serverHost: String,
-        serverPort: Int,
-        tunnelMethod: String,
-        sniHost: String,
-        rawPayload: String,
-        useRemoteProxy: Boolean,
-        proxyUser: String,
-        proxyPass: String,
-        fragmentTls: Boolean
-    ) {
-        client.soTimeout = 15_000
-        val clientIn = client.getInputStream()
-        val clientOut = client.getOutputStream()
-
-        val headerData = AeroHttpProxyUtils.readHttpHeaderBytes(clientIn) ?: return
-        val headerText = String(headerData.bytes, 0, headerData.headerEndIndex, Charsets.ISO_8859_1)
-        val lines = headerText.split("\r\n")
-        val requestLine = lines.firstOrNull()?.trim() ?: return
-        val parts = requestLine.split(" ")
-        if (parts.size < 2) return
-
-        val method = parts[0].uppercase(Locale.US)
-        val target = parts[1]
-        val version = parts.getOrElse(2) { "HTTP/1.1" }
-        val leftoverOffset = headerData.bodyStartOffset
-        val leftoverLen = (headerData.bytes.size - leftoverOffset).coerceAtLeast(0)
-
-        var upstream: Socket? = null
-        try {
-            if (method == "CONNECT") {
-                val (targetHost, targetPort) = AeroHttpProxyUtils.parseHostPort(target, 443)
-                val activeUpstream = openTunnelUpstreamSocket(
-                    serverHost = serverHost,
-                    serverPort = serverPort,
-                    tunnelMethod = tunnelMethod,
-                    sniHost = sniHost,
-                    rawPayload = rawPayload,
-                    useRemoteProxy = useRemoteProxy,
-                    proxyUser = proxyUser,
-                    proxyPass = proxyPass,
-                    targetHost = targetHost,
-                    targetPort = targetPort
-                )
-                upstream = activeUpstream
-                client.soTimeout = 0
-
-                clientOut.write(
-                    "HTTP/1.1 200 Connection Established\r\nProxy-Agent: AeroTunnel-Pro/3.0\r\n\r\n"
-                        .toByteArray(Charsets.ISO_8859_1)
-                )
-                clientOut.flush()
-
-                if (leftoverLen > 0) {
-                    writeWithOptionalTlsSplit(
-                        output = activeUpstream.getOutputStream(),
-                        data = headerData.bytes,
-                        offset = leftoverOffset,
-                        length = leftoverLen,
-                        enableSplit = fragmentTls
-                    )
-                }
-
-                relayTunnelBidirectional(
-                    client = client,
-                    upstream = activeUpstream,
-                    fragmentFirstClientTls = fragmentTls && leftoverLen == 0
-                )
-            } else {
-                val hostHeader = lines.drop(1)
-                    .firstOrNull { it.startsWith("Host:", ignoreCase = true) }
-                    ?.substringAfter(":")?.trim()
-                val (targetHost, targetPort, requestPath) = AeroHttpProxyUtils.parseHttpTarget(target, hostHeader)
-                if (targetHost.isBlank()) return
-
-                val rebuilt = buildString {
-                    append("$method $requestPath $version\r\n")
-                    lines.drop(1).forEach { hdr ->
-                        if (hdr.isNotBlank() && !hdr.startsWith("Proxy-Connection:", ignoreCase = true)) {
-                            append("$hdr\r\n")
-                        }
-                    }
-                    append("Connection: close\r\n\r\n")
-                }.toByteArray(Charsets.ISO_8859_1)
-
-                val activeUpstream = openTunnelUpstreamSocket(
-                    serverHost = serverHost,
-                    serverPort = serverPort,
-                    tunnelMethod = tunnelMethod,
-                    sniHost = sniHost,
-                    rawPayload = rawPayload,
-                    useRemoteProxy = useRemoteProxy,
-                    proxyUser = proxyUser,
-                    proxyPass = proxyPass,
-                    targetHost = targetHost,
-                    targetPort = targetPort
-                )
-                upstream = activeUpstream
-                client.soTimeout = 0
-
-                val upOut = activeUpstream.getOutputStream()
-                upOut.write(rebuilt)
-                if (leftoverLen > 0) {
-                    upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
-                }
-                upOut.flush()
-
-                relayTunnelBidirectional(
-                    client = client,
-                    upstream = activeUpstream,
-                    fragmentFirstClientTls = false
-                )
-            }
-        } catch (_: Exception) {
-            runCatching {
-                clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                clientOut.flush()
-            }
-        } finally {
-            upstream?.let {
-                localProxySockets.remove(it)
-                runCatching { it.close() }
-            }
-        }
-    }
-
-    private suspend fun relayTunnelBidirectional(
-        client: Socket,
-        upstream: Socket,
-        fragmentFirstClientTls: Boolean
-    ) = coroutineScope {
-        val clientIn = client.getInputStream()
-        val clientOut = client.getOutputStream()
-        val upIn = upstream.getInputStream()
-        val upOut = upstream.getOutputStream()
-
-        try {
-            val j1 = launch(AeroRelayPool.dispatcher) {
-                copyTunnelStream(clientIn, upOut, fragmentFirstTls = fragmentFirstClientTls)
-                runCatching { upstream.shutdownOutput() }
-            }
-            val j2 = launch(AeroRelayPool.dispatcher) {
-                copyTunnelStream(upIn, clientOut, fragmentFirstTls = false)
-                runCatching { client.shutdownOutput() }
-            }
-            j1.join()
-            j2.join()
-        } catch (_: RejectedExecutionException) {
-            runCatching { upstream.close() }
-            runCatching { client.close() }
-        }
-    }
-
-    private fun copyTunnelStream(
-        input: InputStream,
-        output: OutputStream,
-        fragmentFirstTls: Boolean
-    ) {
-        val buffer = ByteArray(16 * 1024)
-        var firstPacket = true
-        try {
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                if (firstPacket && fragmentFirstTls) {
-                    writeWithOptionalTlsSplit(output, buffer, 0, read, enableSplit = true)
-                } else {
-                    output.write(buffer, 0, read)
-                    output.flush()
-                }
-                firstPacket = false
-            }
-        } catch (_: Exception) {
-            // Cierre limpio
-        }
-    }
-
-    private fun writeWithOptionalTlsSplit(
-        output: OutputStream,
-        data: ByteArray,
-        offset: Int,
-        length: Int,
-        enableSplit: Boolean
-    ) {
-        val isTlsClientHello = enableSplit && length > 6 && (data[offset].toInt() and 0xFF) == 0x16
-        if (isTlsClientHello) {
-            output.write(data, offset, 5)
-            output.flush()
-            output.write(data, offset + 5, length - 5)
-            output.flush()
-        } else {
-            output.write(data, offset, length)
-            output.flush()
-        }
-    }
-
-    private data class HandshakeResult(
-        val success: Boolean,
-        val pingMs: Long,
-        val banner: String?
-    )
-
-    private suspend fun performHandshake(
-        serverHost: String,
-        serverPort: Int,
-        tunnelMethod: String,
-        ecosystem: String,
-        sniHost: String,
-        expandedChunks: List<String>,
-        useDelaySplit: Boolean = false
-    ): HandshakeResult {
-        var measuredPing = 48L
-        var banner: String? = null
-        val sniTarget = sniHost.trim().ifBlank { serverHost }
-
-        val ok = runCatching {
-            measuredPing = measureTimeMillis {
-                if (tunnelMethod == "SSL" || ecosystem.contains("V2RAY", ignoreCase = true)) {
-                    val cleanSni = sniTarget.substringBefore(';').trim()
-                    val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                    Socket().use { raw ->
-                        if (!protect(raw)) error("protect failed")
-                        raw.connect(InetSocketAddress(serverHost, serverPort), 3500)
-                        (sslFactory.createSocket(raw, cleanSni.ifBlank { serverHost }, serverPort, true) as SSLSocket).use { ssl ->
-                            ssl.soTimeout = 3500
-                            val params = ssl.sslParameters
-                            if (cleanSni.isNotBlank() &&
-                                !cleanSni.contains(':') &&
-                                !Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(cleanSni)
-                            ) {
-                                params.serverNames = listOf(SNIHostName(cleanSni))
-                            }
-                            params.endpointIdentificationAlgorithm = "HTTPS"
-                            ssl.sslParameters = params
-                            ssl.startHandshake()
-                            banner = "TLS ${ssl.session.protocol}"
-                        }
-                    }
-                } else {
-                    Socket().use { sock ->
-                        protect(sock)
-                        sock.connect(InetSocketAddress(serverHost, serverPort), 3500)
-                        sock.soTimeout = 900
-                        val out = sock.getOutputStream()
-                        expandedChunks.forEachIndexed { idx, chunk ->
-                            out.write(chunk.toByteArray(Charsets.ISO_8859_1))
-                            out.flush()
-                            if (idx < expandedChunks.lastIndex) {
-                                delay(if (useDelaySplit) 250L else 35L)
-                            }
-                        }
-                        banner = runCatching {
-                            sock.getInputStream().bufferedReader().readLine()
-                        }.getOrNull()
-                    }
-                }
-            }
-            true
-        }.getOrDefault(false)
-
-        return HandshakeResult(ok, measuredPing, banner)
+        localHttpProxy.stop()
     }
 
     private suspend fun acquireWakeLock() {
@@ -1607,10 +1160,7 @@ class AeroVpnService : VpnService() {
     }
 
     private fun updateNotification(title: String, text: String) {
-        runCatching {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIFICATION_ID, buildForegroundNotification(title, text))
-        }
+        notificationManager.update(title, text)
     }
 
     private fun cleanupTunnelResources(unregisterWatcher: Boolean = true) {
@@ -1630,6 +1180,8 @@ class AeroVpnService : VpnService() {
         tunInterface = null
         activeLocalHttpProxyPort = -1
         activeLocalSocksPort = -1
+        activeLocalProxyUser = ""
+        activeLocalProxyPass = ""
         releaseWakeLock()
     }
 
@@ -1660,12 +1212,7 @@ class AeroVpnService : VpnService() {
         )
         _vpnLogs.tryEmit(reason)
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
         lifecycleScope.launch {
             lifecycleMutex.withLock {
@@ -1709,58 +1256,11 @@ class AeroVpnService : VpnService() {
         _vpnLogs.emit(msg)
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "AeroTunnel Pro VPN",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Estado en vivo del túnel AeroTunnel Pro"
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildForegroundNotification(title: String, text: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pendingOpen = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, AeroVpnService::class.java).apply {
-            action = ACTION_DISCONNECT
-        }
-        val pendingStop = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_aerotunnel)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(pendingOpen)
-            .addAction(0, "DESCONECTAR", pendingStop)
-            .build()
-    }
-
     companion object {
         const val ACTION_CONNECT = "com.aerotunnel.app.action.CONNECT"
         const val ACTION_DISCONNECT = "com.aerotunnel.app.action.DISCONNECT"
         const val EXTRA_LAUNCH_ID = "extra_launch_id"
 
-        private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
         private const val XRAY_SOCKS_PORT = 10808
         private const val XRAY_HTTP_PORT = 10809
 
@@ -1770,18 +1270,20 @@ class AeroVpnService : VpnService() {
         @Volatile
         var activeLocalSocksPort: Int = -1
 
-        private val DEFAULT_DIRECT_HOSTS = setOf(
-            "1.1.1.1",
-            "1.0.0.1",
-            "8.8.8.8",
-            "8.8.4.4",
-            "104.16.132.229",
-            "104.18.32.149",
-            "www.google.com"
-        )
+        @Volatile
+        var activeLocalProxyUser: String = ""
 
-        private const val CHANNEL_ID = "aerotunnel_vpn_channel"
-        private const val NOTIFICATION_ID = 1001
+        @Volatile
+        var activeLocalProxyPass: String = ""
+
+        internal fun generateLocalSessionToken(length: Int = 24): String {
+            val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+            val rng = SecureRandom()
+            return buildString(length) {
+                repeat(length) { append(alphabet[rng.nextInt(alphabet.length)]) }
+            }
+        }
+
         private const val HEALTH_CHECK_INTERVAL_SEC = 30
 
         internal const val MAX_AUTO_RECONNECT_ATTEMPTS = 5

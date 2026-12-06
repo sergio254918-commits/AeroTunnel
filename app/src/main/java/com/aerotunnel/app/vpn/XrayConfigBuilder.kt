@@ -27,7 +27,13 @@ object XrayConfigBuilder {
         firewallBlockedIps: List<String> = emptyList(),
         localUpstreamSocksPort: Int? = null,
         localUpstreamHttpPort: Int? = null,
-        localInspectorMode: Boolean = false
+        localInspectorMode: Boolean = false,
+        localInboundAuthUser: String = "",
+        localInboundAuthPass: String = "",
+        localUpstreamSocksUser: String = "",
+        localUpstreamSocksPass: String = "",
+        localUpstreamHttpUser: String = "",
+        localUpstreamHttpPass: String = ""
     ): String = buildXrayConfigJson(
         server = server.toAeroServer(),
         socksPort = socksPort,
@@ -44,7 +50,13 @@ object XrayConfigBuilder {
         firewallBlockedIps = firewallBlockedIps,
         localUpstreamSocksPort = localUpstreamSocksPort,
         localUpstreamHttpPort = localUpstreamHttpPort,
-        localInspectorMode = localInspectorMode
+        localInspectorMode = localInspectorMode,
+        localInboundAuthUser = localInboundAuthUser,
+        localInboundAuthPass = localInboundAuthPass,
+        localUpstreamSocksUser = localUpstreamSocksUser,
+        localUpstreamSocksPass = localUpstreamSocksPass,
+        localUpstreamHttpUser = localUpstreamHttpUser,
+        localUpstreamHttpPass = localUpstreamHttpPass
     )
 
     fun buildXrayConfigJson(
@@ -63,7 +75,13 @@ object XrayConfigBuilder {
         firewallBlockedIps: List<String> = emptyList(),
         localUpstreamSocksPort: Int? = null,
         localUpstreamHttpPort: Int? = null,
-        localInspectorMode: Boolean = false
+        localInspectorMode: Boolean = false,
+        localInboundAuthUser: String = "",
+        localInboundAuthPass: String = "",
+        localUpstreamSocksUser: String = "",
+        localUpstreamSocksPass: String = "",
+        localUpstreamHttpUser: String = "",
+        localUpstreamHttpPass: String = ""
     ): String {
         val proto = server.protocol.trim().uppercase(Locale.US)
 
@@ -77,10 +95,16 @@ object XrayConfigBuilder {
                 rawJson = server.customXrayJson,
                 socksPort = socksPort,
                 httpPort = httpPort,
+                dnsPrimary = dnsPrimary,
+                dnsSecondary = dnsSecondary,
+                dnsMode = dnsMode,
                 enableTunInbound = enableTunInbound,
                 tunMtu = tunMtu,
+                bypassLan = bypassLan,
                 firewallBlockedDomains = firewallBlockedDomains,
-                firewallBlockedIps = firewallBlockedIps
+                firewallBlockedIps = firewallBlockedIps,
+                localInboundAuthUser = localInboundAuthUser,
+                localInboundAuthPass = localInboundAuthPass
             )
             if (merged != null) return merged
         }
@@ -122,6 +146,42 @@ object XrayConfigBuilder {
                     """.trimIndent()
                 )
             }
+            val hasLocalAuth = localInboundAuthUser.isNotBlank() && localInboundAuthPass.isNotBlank()
+            val socksSettingsJson = if (hasLocalAuth) {
+                """
+                {
+                    "auth": "password",
+                    "accounts": [
+                      {
+                        "user": "${esc(localInboundAuthUser)}",
+                        "pass": "${esc(localInboundAuthPass)}"
+                      }
+                    ],
+                    "udp": true
+                  }
+                """.trimIndent()
+            } else {
+                """
+                {
+                    "auth": "noauth",
+                    "udp": true
+                  }
+                """.trimIndent()
+            }
+            val httpSettingsJson = if (hasLocalAuth) {
+                """
+                {
+                    "accounts": [
+                      {
+                        "user": "${esc(localInboundAuthUser)}",
+                        "pass": "${esc(localInboundAuthPass)}"
+                      }
+                    ]
+                  }
+                """.trimIndent()
+            } else {
+                "{}"
+            }
             add(
                 """
                 {
@@ -129,10 +189,7 @@ object XrayConfigBuilder {
                   "listen": "127.0.0.1",
                   "port": $socksPort,
                   "protocol": "socks",
-                  "settings": {
-                    "auth": "noauth",
-                    "udp": true
-                  },
+                  "settings": $socksSettingsJson,
                   "sniffing": {
                     "enabled": true,
                     "destOverride": ["http", "tls", "quic"]
@@ -147,7 +204,7 @@ object XrayConfigBuilder {
                   "listen": "127.0.0.1",
                   "port": $httpPort,
                   "protocol": "http",
-                  "settings": {},
+                  "settings": $httpSettingsJson,
                   "sniffing": {
                     "enabled": true,
                     "destOverride": ["http", "tls"]
@@ -172,7 +229,19 @@ object XrayConfigBuilder {
                 }
             """.trimIndent()
 
-            localUpstreamSocksPort != null && localUpstreamSocksPort > 0 -> """
+            localUpstreamSocksPort != null && localUpstreamSocksPort > 0 -> {
+                val usersBlock = if (localUpstreamSocksUser.isNotBlank() && localUpstreamSocksPass.isNotBlank()) {
+                    """,
+                        "users": [
+                          {
+                            "user": "${esc(localUpstreamSocksUser)}",
+                            "pass": "${esc(localUpstreamSocksPass)}"
+                          }
+                        ]"""
+                } else {
+                    ""
+                }
+                """
                 {
                   "tag": "proxy",
                   "protocol": "socks",
@@ -180,14 +249,27 @@ object XrayConfigBuilder {
                     "servers": [
                       {
                         "address": "127.0.0.1",
-                        "port": $localUpstreamSocksPort
+                        "port": $localUpstreamSocksPort$usersBlock
                       }
                     ]
                   }
                 }
             """.trimIndent()
+            }
 
-            localUpstreamHttpPort != null && localUpstreamHttpPort > 0 -> """
+            localUpstreamHttpPort != null && localUpstreamHttpPort > 0 -> {
+                val usersBlock = if (localUpstreamHttpUser.isNotBlank() && localUpstreamHttpPass.isNotBlank()) {
+                    """,
+                        "users": [
+                          {
+                            "user": "${esc(localUpstreamHttpUser)}",
+                            "pass": "${esc(localUpstreamHttpPass)}"
+                          }
+                        ]"""
+                } else {
+                    ""
+                }
+                """
                 {
                   "tag": "proxy",
                   "protocol": "http",
@@ -195,12 +277,13 @@ object XrayConfigBuilder {
                     "servers": [
                       {
                         "address": "127.0.0.1",
-                        "port": $localUpstreamHttpPort
+                        "port": $localUpstreamHttpPort$usersBlock
                       }
                     ]
                   }
                 }
             """.trimIndent()
+            }
 
             proto == "HYSTERIA2" -> {
                 val hyAlpn = server.alpn.split(",")
@@ -208,19 +291,40 @@ object XrayConfigBuilder {
                     .filter { it.isNotEmpty() }
                     .ifEmpty { listOf("h3") }
                     .joinToString(", ") { "\"${esc(it)}\"" }
-                val finalMaskSection = if (server.obfsPassword.isNotBlank()) {
-                    val obfsType = server.obfsType.trim().ifBlank { "salamander" }
-                    """,
-                      "finalmask": {
-                        "udp": [
-                          {
-                            "type": "${esc(obfsType)}",
-                            "settings": {
-                              "password": "${esc(server.obfsPassword)}"
-                            }
-                          }
-                        ]
-                      }"""
+                val finalMaskEntries = buildList {
+                    if (server.obfsPassword.isNotBlank()) {
+                        val obfsType = server.obfsType.trim().ifBlank { "salamander" }
+                        add(
+                            """
+                            "udp": [
+                              {
+                                "type": "${esc(obfsType)}",
+                                "settings": {
+                                  "password": "${esc(server.obfsPassword)}"
+                                }
+                              }
+                            ]
+                            """.trimIndent()
+                        )
+                    }
+                    val quicEntries = buildList {
+                        val cleanHop = server.portHopping.trim()
+                        val hasBandwidth = server.upMbps > 0 && server.downMbps > 0
+                        if (hasBandwidth) {
+                            add("\"congestion\": \"brutal\"")
+                            add("\"brutalUp\": \"${server.upMbps.coerceIn(1, 10000)} mbps\"")
+                            add("\"brutalDown\": \"${server.downMbps.coerceIn(1, 10000)} mbps\"")
+                        }
+                        if (cleanHop.isNotEmpty()) {
+                            add("\"udpHop\": { \"ports\": \"${esc(cleanHop)}\", \"interval\": \"30\" }")
+                        }
+                    }
+                    if (quicEntries.isNotEmpty()) {
+                        add("\"quicParams\": { ${quicEntries.joinToString(", ")} }")
+                    }
+                }
+                val finalMaskSection = if (finalMaskEntries.isNotEmpty()) {
+                    ",\n                      \"finalmask\": {\n                        ${finalMaskEntries.joinToString(",\n                        ")}\n                      }"
                 } else {
                     ""
                 }
@@ -334,35 +438,12 @@ object XrayConfigBuilder {
 
         val forceTcpDns = (localUpstreamSocksPort != null && localUpstreamSocksPort > 0) ||
             (localUpstreamHttpPort != null && localUpstreamHttpPort > 0)
-        val cleanPrimaryIp = dnsPrimary.trim().takeIf {
-            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
-        } ?: "1.1.1.1"
-        val cleanSecondaryIp = dnsSecondary.trim().takeIf {
-            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
-        } ?: "1.0.0.1"
-
-        val dnsServers = buildList {
-            if (dnsMode.equals("DOH", ignoreCase = true) || dnsPrimary.startsWith("https://", ignoreCase = true)) {
-                val dohUrl = when {
-                    dnsPrimary.startsWith("https://", ignoreCase = true) -> dnsPrimary
-                    cleanPrimaryIp == "8.8.8.8" || cleanPrimaryIp == "8.8.4.4" -> "https://dns.google/dns-query"
-                    cleanPrimaryIp == "9.9.9.9" || cleanPrimaryIp == "149.112.112.112" -> "https://dns.quad9.net/dns-query"
-                    cleanPrimaryIp == "94.140.14.14" || cleanPrimaryIp == "94.140.15.15" -> "https://dns.adguard-dns.com/dns-query"
-                    else -> "https://1.1.1.1/dns-query"
-                }
-                add("\"${esc(dohUrl)}\"")
-            } else if (forceTcpDns) {
-                add("\"tcp://${esc(cleanPrimaryIp)}:53\"")
-                if (cleanSecondaryIp != cleanPrimaryIp) {
-                    add("\"tcp://${esc(cleanSecondaryIp)}:53\"")
-                }
-            } else {
-                add("\"${esc(cleanPrimaryIp)}\"")
-                if (cleanSecondaryIp != cleanPrimaryIp) {
-                    add("\"${esc(cleanSecondaryIp)}\"")
-                }
-            }
-        }.joinToString(", ")
+        val dnsServers = buildDnsServerList(
+            dnsPrimary = dnsPrimary,
+            dnsSecondary = dnsSecondary,
+            dnsMode = dnsMode,
+            forceTcpDns = forceTcpDns
+        ).joinToString(", ") { "\"${esc(it)}\"" }
 
         val rulesList = buildList {
             if (firewallBlockedDomains.isNotEmpty()) {
@@ -401,21 +482,44 @@ object XrayConfigBuilder {
                     """.trimIndent()
                 )
             }
+            add(
+                """
+                {
+                  "type": "field",
+                  "ip": ["127.0.0.0/8", "::1/128"],
+                  "outboundTag": "blackhole"
+                }
+                """.trimIndent()
+            )
+            add(
+                """
+                {
+                  "type": "field",
+                  "inboundTag": ["http-in"],
+                  "ip": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "100.64.0.0/10",
+                    "fc00::/7",
+                    "fe80::/10"
+                  ],
+                  "outboundTag": "blackhole"
+                }
+                """.trimIndent()
+            )
             if (bypassLan && !localInspectorMode) {
+                val tunScopeLine = if (enableTunInbound) {
+                    "\"inboundTag\": [\"tun-in\"],\n                      "
+                } else {
+                    ""
+                }
                 add(
                     """
                     {
                       "type": "field",
-                      "ip": ["127.0.0.0/8", "::1/128"],
-                      "outboundTag": "blackhole"
-                    }
-                    """.trimIndent()
-                )
-                add(
-                    """
-                    {
-                      "type": "field",
-                      "ip": [
+                      ${tunScopeLine}"ip": [
                         "10.0.0.0/8",
                         "172.16.0.0/12",
                         "192.168.0.0/16",
@@ -424,16 +528,6 @@ object XrayConfigBuilder {
                         "fe80::/10"
                       ],
                       "outboundTag": "direct"
-                    }
-                    """.trimIndent()
-                )
-            } else {
-                add(
-                    """
-                    {
-                      "type": "field",
-                      "ip": ["127.0.0.0/8", "::1/128"],
-                      "outboundTag": "blackhole"
                     }
                     """.trimIndent()
                 )
@@ -543,6 +637,12 @@ object XrayConfigBuilder {
                 } else {
                     server.host
                 }
+                val reservedBytes = parseWireGuardReserved(server.flow)
+                val reservedLine = if (reservedBytes != null) {
+                    ",\n                  \"reserved\": [${reservedBytes.joinToString(", ")}]"
+                } else {
+                    ""
+                }
                 """
                 {
                   "secretKey": "${esc(server.wgPrivateKey)}",
@@ -553,7 +653,8 @@ object XrayConfigBuilder {
                       "endpoint": "${esc(wgHost)}:${server.port}"
                     }
                   ],
-                  "mtu": 1420
+                  "mtu": 1420,
+                  "noKernelTun": true$reservedLine
                 }
                 """.trimIndent()
             }
@@ -698,18 +799,118 @@ object XrayConfigBuilder {
         """.trimIndent()
     }
 
+    private val DANGEROUS_TOP_LEVEL_KEYS = setOf(
+        "api",
+        "reverse",
+        "observatory",
+        "burstObservatory",
+        "fakedns"
+    )
+
+    private val DANGEROUS_FILE_PATH_KEYS = setOf(
+        "certificateFile",
+        "keyFile"
+    )
+
+    private val PRIVATE_LAN_CIDRS = listOf(
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10"
+    )
+
+    private val HTTP_IN_FORBIDDEN_CIDRS = listOf(
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
+        "fe80::/10"
+    )
+
+    private fun buildDnsServerList(
+        dnsPrimary: String,
+        dnsSecondary: String,
+        dnsMode: String,
+        forceTcpDns: Boolean
+    ): List<String> {
+        val cleanPrimaryIp = dnsPrimary.trim().takeIf {
+            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
+        } ?: "1.1.1.1"
+        val cleanSecondaryIp = dnsSecondary.trim().takeIf {
+            it.isNotBlank() && !it.startsWith("http", ignoreCase = true) && !it.contains("/")
+        } ?: "1.0.0.1"
+
+        return buildList {
+            if (dnsMode.equals("DOH", ignoreCase = true) || dnsPrimary.startsWith("https://", ignoreCase = true)) {
+                val dohUrl = when {
+                    dnsPrimary.startsWith("https://", ignoreCase = true) -> dnsPrimary
+                    cleanPrimaryIp == "8.8.8.8" || cleanPrimaryIp == "8.8.4.4" -> "https://dns.google/dns-query"
+                    cleanPrimaryIp == "9.9.9.9" || cleanPrimaryIp == "149.112.112.112" -> "https://dns.quad9.net/dns-query"
+                    cleanPrimaryIp == "94.140.14.14" || cleanPrimaryIp == "94.140.15.15" -> "https://dns.adguard-dns.com/dns-query"
+                    else -> "https://1.1.1.1/dns-query"
+                }
+                add(dohUrl)
+            } else if (forceTcpDns) {
+                add("tcp://$cleanPrimaryIp:53")
+                if (cleanSecondaryIp != cleanPrimaryIp) {
+                    add("tcp://$cleanSecondaryIp:53")
+                }
+            } else {
+                add(cleanPrimaryIp)
+                if (cleanSecondaryIp != cleanPrimaryIp) {
+                    add(cleanSecondaryIp)
+                }
+            }
+        }
+    }
+
+    private fun sanitizeCustomJsonNode(node: Any?): Any? = when (node) {
+        is Map<*, *> -> {
+            val out = LinkedHashMap<String, Any?>()
+            node.forEach { (k, v) ->
+                val keyStr = k?.toString() ?: return@forEach
+                if (keyStr in DANGEROUS_FILE_PATH_KEYS) return@forEach
+                out[keyStr] = sanitizeCustomJsonNode(v)
+            }
+            out
+        }
+        is List<*> -> node.map { sanitizeCustomJsonNode(it) }
+        else -> node
+    }
+
+    internal fun parseWireGuardReserved(raw: String): List<Int>? {
+        val clean = raw.trim().trim('[', ']')
+        if (clean.isEmpty()) return null
+        val parts = clean.split(",").mapNotNull { it.trim().toIntOrNull() }
+        return if (parts.size == 3 && parts.all { it in 0..255 }) parts else null
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun mergeCustomXrayJson(
         rawJson: String,
         socksPort: Int,
         httpPort: Int,
+        dnsPrimary: String,
+        dnsSecondary: String,
+        dnsMode: String,
         enableTunInbound: Boolean,
         tunMtu: Int,
+        bypassLan: Boolean,
         firewallBlockedDomains: List<String>,
-        firewallBlockedIps: List<String>
+        firewallBlockedIps: List<String>,
+        localInboundAuthUser: String = "",
+        localInboundAuthPass: String = ""
     ): String? {
         val parsed = runCatching { PureJsonParser(rawJson).parseRootObject() }.getOrNull() ?: return null
         val root = LinkedHashMap<String, Any?>(parsed)
+
+        // Neutralizar escritura arbitraria de archivos en sandbox y listeners peligrosos
+        root["log"] = mapOf("loglevel" to "warning")
+        DANGEROUS_TOP_LEVEL_KEYS.forEach { root.remove(it) }
 
         if (!root.containsKey("stats")) {
             root["stats"] = emptyMap<String, Any?>()
@@ -722,24 +923,42 @@ object XrayConfigBuilder {
                 )
             )
         }
+        if (enableTunInbound && !root.containsKey("dns")) {
+            root["dns"] = mapOf(
+                "servers" to buildDnsServerList(
+                    dnsPrimary = dnsPrimary,
+                    dnsSecondary = dnsSecondary,
+                    dnsMode = dnsMode,
+                    forceTcpDns = false
+                )
+            )
+        }
 
         val rawInbounds = (root["inbounds"] as? List<Any?>) ?: emptyList()
         val existingInbounds = rawInbounds.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             val inbProto = (map["protocol"] as? String)?.trim()?.lowercase(Locale.US).orEmpty()
-            if (inbProto == "dokodemo-door") return@mapNotNull null
+            val inbTag = (map["tag"] as? String)?.trim().orEmpty()
+            val inbPort = when (val p = map["port"]) {
+                is Number -> p.toInt()
+                is String -> p.toIntOrNull()
+                else -> null
+            }
+            if (inbProto in setOf("dokodemo-door", "api", "wireguard")) return@mapNotNull null
             if (enableTunInbound && inbProto == "tun") return@mapNotNull null
-            val copy = LinkedHashMap<String, Any?>()
-            map.forEach { (k, v) -> if (k != null) copy[k.toString()] = v }
+            // Evitar colisiones de tag o puerto con nuestros inbounds canónicos socks-in/http-in
+            if (inbTag == "socks-in" || inbTag == "http-in") return@mapNotNull null
+            if (inbPort != null && (inbPort == socksPort || inbPort == httpPort)) return@mapNotNull null
+
+            val sanitized = sanitizeCustomJsonNode(map) as LinkedHashMap<String, Any?>
             if (inbProto != "tun") {
-                val listen = (copy["listen"] as? String)?.trim().orEmpty()
+                val listen = (sanitized["listen"] as? String)?.trim().orEmpty()
                 if (listen != "127.0.0.1" && listen != "::1") {
-                    copy["listen"] = "127.0.0.1"
+                    sanitized["listen"] = "127.0.0.1"
                 }
             }
-            copy
+            sanitized
         }.toMutableList<Any?>()
-        val existingTags = existingInbounds.mapNotNull { (it as? Map<*, *>)?.get("tag") as? String }.toSet()
         if (enableTunInbound) {
             existingInbounds.add(
                 0,
@@ -751,35 +970,62 @@ object XrayConfigBuilder {
                 )
             )
         }
-        if ("socks-in" !in existingTags) {
-            existingInbounds.add(
-                mapOf(
-                    "tag" to "socks-in",
-                    "listen" to "127.0.0.1",
-                    "port" to socksPort,
-                    "protocol" to "socks",
-                    "settings" to mapOf("auth" to "noauth", "udp" to true)
-                )
+        val hasLocalAuth = localInboundAuthUser.isNotBlank() && localInboundAuthPass.isNotBlank()
+        val socksSettingsMap: Map<String, Any?> = if (hasLocalAuth) {
+            mapOf(
+                "auth" to "password",
+                "accounts" to listOf(mapOf("user" to localInboundAuthUser, "pass" to localInboundAuthPass)),
+                "udp" to true
             )
+        } else {
+            mapOf("auth" to "noauth", "udp" to true)
         }
-        if ("http-in" !in existingTags) {
-            existingInbounds.add(
-                mapOf(
-                    "tag" to "http-in",
-                    "listen" to "127.0.0.1",
-                    "port" to httpPort,
-                    "protocol" to "http",
-                    "settings" to emptyMap<String, Any?>()
-                )
+        val httpSettingsMap: Map<String, Any?> = if (hasLocalAuth) {
+            mapOf(
+                "accounts" to listOf(mapOf("user" to localInboundAuthUser, "pass" to localInboundAuthPass))
             )
+        } else {
+            emptyMap()
         }
+        existingInbounds.add(
+            mapOf(
+                "tag" to "socks-in",
+                "listen" to "127.0.0.1",
+                "port" to socksPort,
+                "protocol" to "socks",
+                "settings" to socksSettingsMap,
+                "sniffing" to mapOf("enabled" to true, "destOverride" to listOf("http", "tls", "quic"))
+            )
+        )
+        existingInbounds.add(
+            mapOf(
+                "tag" to "http-in",
+                "listen" to "127.0.0.1",
+                "port" to httpPort,
+                "protocol" to "http",
+                "settings" to httpSettingsMap,
+                "sniffing" to mapOf("enabled" to true, "destOverride" to listOf("http", "tls"))
+            )
+        )
         root["inbounds"] = existingInbounds
 
-        val existingOutbounds = ((root["outbounds"] as? List<Any?>) ?: emptyList()).toMutableList()
+        val existingOutbounds = ((root["outbounds"] as? List<Any?>) ?: emptyList())
+            .map { sanitizeCustomJsonNode(it) }
+            .toMutableList()
         val outTags = existingOutbounds.mapNotNull { (it as? Map<*, *>)?.get("tag") as? String }.toSet()
+        if (bypassLan && "direct" !in outTags) {
+            existingOutbounds.add(
+                mapOf("tag" to "direct", "protocol" to "freedom", "settings" to emptyMap<String, Any?>())
+            )
+        }
         if ("blackhole" !in outTags) {
             existingOutbounds.add(
                 mapOf("tag" to "blackhole", "protocol" to "blackhole", "settings" to emptyMap<String, Any?>())
+            )
+        }
+        if (enableTunInbound && "dns-out" !in outTags) {
+            existingOutbounds.add(
+                mapOf("tag" to "dns-out", "protocol" to "dns")
             )
         }
         root["outbounds"] = existingOutbounds
@@ -787,22 +1033,51 @@ object XrayConfigBuilder {
         val routing = LinkedHashMap<String, Any?>(
             (root["routing"] as? Map<String, Any?>) ?: mapOf("domainStrategy" to "AsIs")
         )
-        val rules = ((routing["rules"] as? List<Any?>) ?: emptyList()).toMutableList()
-        rules.add(
-            0,
+        val existingRules = (routing["rules"] as? List<Any?>) ?: emptyList()
+        val hardenedRules = mutableListOf<Any?>()
+        if (firewallBlockedDomains.isNotEmpty()) {
+            hardenedRules.add(mapOf("type" to "field", "domain" to firewallBlockedDomains, "outboundTag" to "blackhole"))
+        }
+        if (firewallBlockedIps.isNotEmpty()) {
+            hardenedRules.add(mapOf("type" to "field", "ip" to firewallBlockedIps, "outboundTag" to "blackhole"))
+        }
+        if (enableTunInbound) {
+            hardenedRules.add(
+                mapOf(
+                    "type" to "field",
+                    "inboundTag" to listOf("tun-in"),
+                    "port" to 53,
+                    "outboundTag" to "dns-out"
+                )
+            )
+        }
+        hardenedRules.add(
             mapOf(
                 "type" to "field",
                 "ip" to listOf("127.0.0.0/8", "::1/128"),
                 "outboundTag" to "blackhole"
             )
         )
-        if (firewallBlockedIps.isNotEmpty()) {
-            rules.add(0, mapOf("type" to "field", "ip" to firewallBlockedIps, "outboundTag" to "blackhole"))
+        hardenedRules.add(
+            mapOf(
+                "type" to "field",
+                "inboundTag" to listOf("http-in"),
+                "ip" to HTTP_IN_FORBIDDEN_CIDRS,
+                "outboundTag" to "blackhole"
+            )
+        )
+        if (bypassLan) {
+            val lanRule = LinkedHashMap<String, Any?>()
+            lanRule["type"] = "field"
+            if (enableTunInbound) {
+                lanRule["inboundTag"] = listOf("tun-in")
+            }
+            lanRule["ip"] = PRIVATE_LAN_CIDRS
+            lanRule["outboundTag"] = "direct"
+            hardenedRules.add(lanRule)
         }
-        if (firewallBlockedDomains.isNotEmpty()) {
-            rules.add(0, mapOf("type" to "field", "domain" to firewallBlockedDomains, "outboundTag" to "blackhole"))
-        }
-        routing["rules"] = rules
+        hardenedRules.addAll(existingRules)
+        routing["rules"] = hardenedRules
         root["routing"] = routing
 
         return serializeJsonValue(root)

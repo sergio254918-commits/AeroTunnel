@@ -51,6 +51,72 @@ object AeroVpnLaunchStore {
     fun decode(rawJson: String): VpnLaunchConfig? =
         runCatching { aeroJsonFormat.decodeFromString<VpnLaunchConfig>(rawJson) }.getOrNull()
 
+    fun buildLaunchConfig(profile: AeroProfile, activeServer: AeroServer?): VpnLaunchConfig {
+        val srv = activeServer ?: AeroServer(
+            id = "local_inspector",
+            name = "Monitor Local PCAPdroid",
+            host = "127.0.0.1",
+            port = 443,
+            protocol = "DIRECT"
+        )
+        val effProxyHost = profile.remoteProxyHost.ifBlank { srv.remoteProxyHost }
+        val effProxyPort = if (profile.remoteProxyHost.isNotBlank()) profile.remoteProxyPort else srv.remoteProxyPort
+        val effProxyUser = profile.remoteProxyUser.ifBlank { srv.remoteProxyUser }
+        val effProxyPass = profile.remoteProxyPass.ifBlank { srv.remoteProxyPass }
+        return VpnLaunchConfig(
+            server = srv.toTypedServer(),
+            tunnelMethod = profile.tunnelMethod,
+            ecosystem = profile.ecosystem,
+            connectionMode = profile.connectionMode,
+            payload = profile.payload,
+            customDns = profile.customDns,
+            sniHost = profile.sniHost,
+            dnsPrimary = profile.dnsPrimary,
+            dnsSecondary = profile.dnsSecondary,
+            autoReconnect = profile.autoReconnect,
+            udpForwarding = profile.udpForwarding,
+            wakeLock = profile.wakeLock,
+            effectiveProxy = RemoteProxyConfig(
+                host = effProxyHost,
+                port = effProxyPort,
+                user = effProxyUser,
+                pass = effProxyPass
+            ),
+            enablePayload = profile.enablePayload,
+            enableSslSni = profile.enableSslSni,
+            enableRemoteProxy = profile.enableRemoteProxy,
+            enableTlsFragment = profile.enableTlsFragment,
+            enableIpv6 = profile.enableIpv6,
+            bypassLan = profile.bypassLan,
+            mtu = profile.mtu,
+            dnsMode = profile.dnsMode,
+            splitTunnelMode = profile.splitTunnelMode,
+            splitTunnelPackages = profile.splitTunnelPackages,
+            enablePacketInspector = profile.enablePacketInspector,
+            enableFirewall = profile.enableFirewall,
+            enableAdBlocklist = profile.enableAdBlocklist,
+            recordPcap = profile.recordPcap,
+            pcapOverIpEnabled = profile.pcapOverIpEnabled,
+            pcapOverIpPort = profile.pcapOverIpPort,
+            maskSensitiveLogs = profile.isLocked || profile.lockServer || profile.lockProxy || profile.lockSni
+        )
+    }
+
+    fun buildAlwaysOnConfig(profile: AeroProfile, servers: List<AeroServer>): VpnLaunchConfig? {
+        if (profile.isExpired()) return null
+        val isLocalMode = profile.ecosystem == "LOCAL_INSPECTOR" || profile.connectionMode == "LOCAL_INSPECTOR"
+        val activeServer = servers.getOrNull(profile.serverIndex)
+        if (!isLocalMode && activeServer == null) return null
+        return buildLaunchConfig(profile, activeServer)
+    }
+
+    fun buildFromSavedPrefs(context: Context): VpnLaunchConfig? {
+        val prefs = AeroPrefs(context)
+        val profile = prefs.loadProfile()
+        val servers = (AeroServerRepository.defaultServers + prefs.loadCustomServers()).distinctBy { it.id }
+        return buildAlwaysOnConfig(profile, servers)
+    }
+
     @Synchronized
     fun saveLaunchConfig(context: Context, config: VpnLaunchConfig): String {
         val launchId = UUID.randomUUID().toString()
@@ -60,7 +126,7 @@ object AeroVpnLaunchStore {
             .edit()
             .putString(KEY_LAUNCH_ID, launchId)
             .putString(KEY_LAUNCH_PAYLOAD, encrypted)
-            .commit()
+            .apply()
         return launchId
     }
 

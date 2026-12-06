@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileDescriptor
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,6 +32,7 @@ class AeroPacketTapBridge(
     private val closed = AtomicBoolean(false)
     private val fatalReported = AtomicBoolean(false)
     private val tunWriteLock = Any()
+    private val blockLogLastSeenMs = ConcurrentHashMap<String, Long>()
     private val bridgeThreadSeq = AtomicInteger(0)
     private val bridgeExecutor = Executors.newFixedThreadPool(2) { runnable ->
         Thread(runnable, "aero-tap-bridge-${bridgeThreadSeq.incrementAndGet()}").apply {
@@ -182,7 +184,11 @@ class AeroPacketTapBridge(
 
                         if (!decision.allowed) {
                             shouldForward = false
-                            onBlockLog("[Firewall] Bloqueado $appName -> ${effectiveHost.ifBlank { parsed.dstIp }}:${parsed.dstPort} (${decision.reason})")
+                            val targetLabel = effectiveHost.ifBlank { parsed.dstIp }
+                            val logKey = "$appName|$targetLabel|${parsed.dstPort}|${decision.reason}"
+                            if (shouldEmitBlockLog(blockLogLastSeenMs, logKey, nowMs)) {
+                                onBlockLog("[Firewall] Bloqueado $appName -> $targetLabel:${parsed.dstPort} (${decision.reason})")
+                            }
                             if (dns != null && !dns.isResponse && parsed.dstPort == 53) {
                                 val nxdomain = AeroPacketParser.buildDnsNxdomainReply(buf, len)
                                 if (nxdomain != null) {
@@ -294,5 +300,30 @@ class AeroPacketTapBridge(
         runCatching { Os.close(bridgeFd) }
         bridgeScope.cancel()
         bridgeExecutor.shutdownNow()
+        blockLogLastSeenMs.clear()
+    }
+
+    companion object {
+        private const val BLOCK_LOG_COOLDOWN_MS = 3_000L
+        private const val MAX_BLOCK_LOG_KEYS = 512
+
+        internal fun shouldEmitBlockLog(
+            lastSeenMap: ConcurrentHashMap<String, Long>,
+            key: String,
+            nowMs: Long
+        ): Boolean {
+            val prev = lastSeenMap[key]
+            if (prev != null && (nowMs - prev) < BLOCK_LOG_COOLDOWN_MS) {
+                return false
+            }
+            if (lastSeenMap.size >= MAX_BLOCK_LOG_KEYS) {
+                lastSeenMap.entries.removeIf { (nowMs - it.value) >= BLOCK_LOG_COOLDOWN_MS }
+                if (lastSeenMap.size >= MAX_BLOCK_LOG_KEYS) {
+                    lastSeenMap.clear()
+                }
+            }
+            lastSeenMap[key] = nowMs
+            return true
+        }
     }
 }

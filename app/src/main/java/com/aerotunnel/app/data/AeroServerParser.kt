@@ -1,7 +1,7 @@
 package com.aerotunnel.app.data
 
+import java.io.ByteArrayOutputStream
 import java.net.URI
-import java.net.URLDecoder
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -146,14 +146,72 @@ object AeroServerParser {
         }.getOrNull()
     }
 
+    internal fun percentDecode(input: String): String {
+        if (!input.contains('%')) return input
+        val out = ByteArrayOutputStream(input.length)
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            if (ch == '%' && i + 2 < input.length) {
+                val hi = Character.digit(input[i + 1], 16)
+                val lo = Character.digit(input[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(utf8)
+            i++
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    private data class ParsedUriParts(
+        val userInfo: String,
+        val host: String,
+        val port: Int,
+        val rawQuery: String
+    )
+
+    private fun parseAuthorityUriResilient(baseUri: String, defaultPort: Int): ParsedUriParts? {
+        val parsed = runCatching { URI(baseUri) }.getOrNull()
+        if (parsed != null && !parsed.host.isNullOrBlank()) {
+            val host = parsed.host.trim().trim('[', ']')
+            val port = (if (parsed.port > 0) parsed.port else defaultPort).coerceIn(1, 65535)
+            return ParsedUriParts(
+                userInfo = parsed.rawUserInfo?.let { percentDecode(it) }?.trim().orEmpty(),
+                host = host,
+                port = port,
+                rawQuery = parsed.rawQuery.orEmpty()
+            )
+        }
+        // Fallback manual tolerante para contraseñas/claves sin percent-encoding (ej. '/', '+', '|', espacios)
+        val afterScheme = baseUri.substringAfter("://", "")
+        if (afterScheme.isBlank()) return null
+        val beforeQuery = afterScheme.substringBefore("?")
+        val rawQuery = afterScheme.substringAfter("?", "")
+        val atIdx = beforeQuery.lastIndexOf('@')
+        val userInfoRaw = if (atIdx > 0) beforeQuery.substring(0, atIdx) else ""
+        val hostPathPart = if (atIdx >= 0) beforeQuery.substring(atIdx + 1) else beforeQuery
+        val authority = hostPathPart.substringBefore("/")
+        val (host, port) = parseHostPortLiteral(authority, defaultPort)
+        if (host.isBlank()) return null
+        return ParsedUriParts(
+            userInfo = percentDecode(userInfoRaw).trim(),
+            host = host,
+            port = port,
+            rawQuery = rawQuery
+        )
+    }
+
     private fun splitUriAndFragment(rawUri: String): Pair<String, String> {
         val hashIdx = rawUri.indexOf('#')
         if (hashIdx < 0) return rawUri to ""
         val base = rawUri.substring(0, hashIdx)
         val rawFrag = rawUri.substring(hashIdx + 1)
-        val decodedFrag = runCatching { URLDecoder.decode(rawFrag, "UTF-8") }
-            .getOrDefault(rawFrag)
-            .trim()
+        val decodedFrag = percentDecode(rawFrag).trim()
         return base to decodedFrag
     }
 
@@ -239,13 +297,13 @@ object AeroServerParser {
 
     private fun parseVlessOrTrojanUri(rawUri: String, protocol: String): AeroServer? {
         val (baseUri, fragName) = splitUriAndFragment(rawUri)
-        val parsed = runCatching { URI(baseUri) }.getOrNull() ?: return null
-        val host = parsed.host?.trim().orEmpty()
-        val userInfo = parsed.userInfo?.trim().orEmpty()
+        val parsed = parseAuthorityUriResilient(baseUri, defaultPort = 443) ?: return null
+        val host = parsed.host
+        val userInfo = parsed.userInfo
         if (host.isEmpty() || userInfo.isEmpty()) return null
 
-        val port = (if (parsed.port > 0) parsed.port else 443).coerceIn(1, 65535)
-        val queryParams = parseQuery(parsed.rawQuery.orEmpty())
+        val port = parsed.port
+        val queryParams = parseQuery(parsed.rawQuery)
         val rawNet = (queryParams["type"] ?: "tcp").trim().lowercase(Locale.US)
         val normalizedNet = if (rawNet == "splithttp") "xhttp" else rawNet
         val network = normalizedNet.takeIf { it in ALLOWED_XRAY_NETWORKS } ?: "tcp"
@@ -307,13 +365,13 @@ object AeroServerParser {
     private fun parseHysteria2Uri(rawUri: String): AeroServer? {
         val (baseUri, fragName) = splitUriAndFragment(rawUri)
         val (safeUri, inlineHop) = normalizePortHoppingUri(baseUri)
-        val parsed = runCatching { URI(safeUri) }.getOrNull() ?: return null
-        val host = parsed.host?.trim().orEmpty()
+        val parsed = parseAuthorityUriResilient(safeUri, defaultPort = 443) ?: return null
+        val host = parsed.host
         if (host.isEmpty()) return null
 
-        val port = (if (parsed.port > 0) parsed.port else 443).coerceIn(1, 65535)
-        val auth = parsed.userInfo?.trim().orEmpty()
-        val query = parseQuery(parsed.rawQuery.orEmpty())
+        val port = parsed.port
+        val auth = parsed.userInfo
+        val query = parseQuery(parsed.rawQuery)
         val sni = (query["sni"] ?: query["peer"] ?: host).ifBlank { host }
         val obfs = query["obfs"].orEmpty()
         val obfsPwd = (query["obfs-password"] ?: query["obfsParam"]).orEmpty()
@@ -346,12 +404,12 @@ object AeroServerParser {
     private fun parseHysteria1OrSlowUdpUri(rawUri: String): AeroServer? {
         val (baseUri, fragName) = splitUriAndFragment(rawUri)
         val (safeUri, inlineHop) = normalizePortHoppingUri(baseUri)
-        val parsed = runCatching { URI(safeUri) }.getOrNull() ?: return null
-        val host = parsed.host?.trim().orEmpty()
+        val parsed = parseAuthorityUriResilient(safeUri, defaultPort = 443) ?: return null
+        val host = parsed.host
         if (host.isEmpty()) return null
 
-        val port = (if (parsed.port > 0) parsed.port else 443).coerceIn(1, 65535)
-        val query = parseQuery(parsed.rawQuery.orEmpty())
+        val port = parsed.port
+        val query = parseQuery(parsed.rawQuery)
         val version = query["version"].orEmpty().lowercase(Locale.US)
         val isSlowUdp = version == "slowudp"
         val proto = if (isSlowUdp) "SLOWUDP" else "HYSTERIA1"
@@ -392,7 +450,7 @@ object AeroServerParser {
     private fun parseShadowsocksUri(rawUri: String): AeroServer? {
         val bodyAndFragment = rawUri.substringAfter("://")
         val fragment = bodyAndFragment.substringAfter("#", "").let {
-            if (it.isNotEmpty()) runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) else ""
+            if (it.isNotEmpty()) percentDecode(it).trim() else ""
         }
         val body = bodyAndFragment.substringBefore("#").substringBefore("?")
 
@@ -402,9 +460,13 @@ object AeroServerParser {
         var port = 443
 
         if (body.contains("@")) {
-            val userPart = body.substringBefore("@")
-            val hostPart = body.substringAfter("@")
-            val decodedUser = decodeBase64Flexible(userPart) ?: userPart
+            val userPart = body.substringBeforeLast("@")
+            val hostPart = body.substringAfterLast("@")
+            val decodedUser = if (userPart.contains(":")) {
+                percentDecode(userPart)
+            } else {
+                decodeBase64Flexible(userPart) ?: percentDecode(userPart)
+            }
             method = decodedUser.substringBefore(":", "aes-256-gcm")
             password = decodedUser.substringAfter(":", "")
             val (h, p) = parseHostPortLiteral(hostPart, 443)
@@ -412,8 +474,8 @@ object AeroServerParser {
             port = p
         } else {
             val decodedAll = decodeBase64Flexible(body) ?: return null
-            val creds = decodedAll.substringBefore("@")
-            val hostPart = decodedAll.substringAfter("@", "")
+            val creds = decodedAll.substringBeforeLast("@")
+            val hostPart = decodedAll.substringAfterLast("@", "")
             method = creds.substringBefore(":", "aes-256-gcm")
             password = creds.substringAfter(":", "")
             val (h, p) = parseHostPortLiteral(hostPart, 443)
@@ -441,15 +503,20 @@ object AeroServerParser {
     private fun parseWireGuardUri(rawUri: String): AeroServer? {
         val (baseUri, fragName) = splitUriAndFragment(rawUri)
         val normalized = baseUri.replaceFirst("wg://", "wireguard://", ignoreCase = true)
-        val parsed = runCatching { URI(normalized) }.getOrNull() ?: return null
-        val host = parsed.host?.trim().orEmpty()
-        val privKey = parsed.userInfo?.trim().orEmpty()
+        val afterScheme = normalized.substringAfter("://", "")
+        val beforeQuery = afterScheme.substringBefore("?")
+        val rawQuery = afterScheme.substringAfter("?", "")
+        val atIdx = beforeQuery.lastIndexOf('@')
+        if (atIdx <= 0) return null
+        val privKey = percentDecode(beforeQuery.substring(0, atIdx)).trim()
+        val hostAndPort = beforeQuery.substring(atIdx + 1).substringBefore("/")
+        val (host, port) = parseHostPortLiteral(hostAndPort, 51820)
         if (host.isEmpty() || privKey.isEmpty()) return null
 
-        val port = (if (parsed.port > 0) parsed.port else 51820).coerceIn(1, 65535)
-        val query = parseQuery(parsed.rawQuery.orEmpty())
+        val query = parseQuery(rawQuery)
         val pubKey = query["publickey"] ?: query["pub"] ?: ""
         val addr = query["address"] ?: "10.66.66.2/32"
+        val reserved = query["reserved"].orEmpty()
         val name = fragName.ifBlank { "WireGuard • $host" }
 
         return AeroServer(
@@ -462,9 +529,11 @@ object AeroServerParser {
             flagMidHex = 0xFFFFFFFF,
             flagBotHex = 0xFF023E73,
             protocol = "WIREGUARD",
+            network = "udp",
             wgPrivateKey = privKey,
             wgPublicKey = pubKey,
             wgAddress = addr,
+            flow = reserved,
             tls = false
         )
     }
@@ -534,14 +603,14 @@ object AeroServerParser {
 
     private fun parseSshUri(rawUri: String): AeroServer? {
         val (baseUri, fragName) = splitUriAndFragment(rawUri)
-        val parsed = runCatching { URI(baseUri) }.getOrNull() ?: return null
-        val host = parsed.host?.trim().orEmpty()
+        val parsed = parseAuthorityUriResilient(baseUri, defaultPort = 22) ?: return null
+        val host = parsed.host
         if (host.isEmpty()) return null
-        val userInfo = parsed.userInfo.orEmpty()
+        val userInfo = parsed.userInfo
         val user = userInfo.substringBefore(":")
         val pass = userInfo.substringAfter(":", "")
-        val port = (if (parsed.port > 0) parsed.port else 22).coerceIn(1, 65535)
-        val query = parseQuery(parsed.rawQuery.orEmpty())
+        val port = parsed.port
+        val query = parseQuery(parsed.rawQuery)
         val sni = query["sni"]?.trim().orEmpty().ifBlank { host }
         val proxySpec = query["proxy"]?.trim().orEmpty()
         val proxyHost = proxySpec.substringBefore(":", "").trim()
@@ -750,10 +819,8 @@ object AeroServerParser {
         return query.split("&").mapNotNull { pair ->
             val idx = pair.indexOf('=')
             if (idx <= 0) return@mapNotNull null
-            val k = pair.substring(0, idx)
-            val v = runCatching {
-                URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-            }.getOrDefault(pair.substring(idx + 1))
+            val k = percentDecode(pair.substring(0, idx))
+            val v = percentDecode(pair.substring(idx + 1))
             k to v
         }.toMap()
     }

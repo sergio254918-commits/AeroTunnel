@@ -14,6 +14,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class ConnectionStatus {
@@ -106,13 +107,17 @@ object AeroTrafficRepository {
     private val ipToDomainCache = ConcurrentHashMap<String, String>()
     private val uidToAppCache = ConcurrentHashMap<Int, Pair<String, String>>()
     private val flowUidCache = ConcurrentHashMap<String, CachedUidEntry>()
-    private val httpDeque = ConcurrentLinkedDeque<CapturedHttpEntry>()
+    private val httpIdOrder = ConcurrentLinkedDeque<String>()
+    private val httpById = ConcurrentHashMap<String, CapturedHttpEntry>()
+    private val httpEntryCount = AtomicInteger(0)
     private val connLastHttpId = ConcurrentHashMap<String, String>()
 
     private val packetSeq = AtomicLong(0L)
     private val totalBytesCounter = AtomicLong(0L)
     private val tapActiveFlag = AtomicBoolean(false)
     private val trimmingInProgress = AtomicBoolean(false)
+    private val snapshotDirty = AtomicBoolean(true)
+    private val lastTimeoutSweepMs = AtomicLong(0L)
 
     @Volatile
     private var appContext: Context? = null
@@ -140,18 +145,21 @@ object AeroTrafficRepository {
             } else {
                 pm.getInstalledApplications(0)
             }
+            val uidMappings = HashMap<String, Int>(apps.size)
             apps.forEach { info ->
                 val label = runCatching { pm.getApplicationLabel(info).toString() }
                     .getOrDefault(info.packageName)
                 uidToAppCache.putIfAbsent(info.uid, label to info.packageName)
-                AeroFirewallEngine.setPackageUidMapping(info.packageName, info.uid)
+                uidMappings[info.packageName] = info.uid
             }
+            AeroFirewallEngine.setPackageUidMappings(uidMappings)
         }
     }
 
     fun setTapBridgeActive(active: Boolean) {
         tapActiveFlag.set(active)
-        refreshSnapshots()
+        snapshotDirty.set(true)
+        refreshSnapshots(force = true)
     }
 
     fun invalidateFlowUid(
@@ -391,13 +399,19 @@ object AeroTrafficRepository {
                 responseHeaders = emptyMap(),
                 bytesSize = parsed.payloadLength.toLong()
             )
-            httpDeque.addFirst(entry)
+            httpById[entryId] = entry
+            httpIdOrder.addFirst(entryId)
             connLastHttpId[key] = entryId
-            while (httpDeque.size > MAX_HTTP_ENTRIES) {
-                httpDeque.pollLast()
+            if (httpEntryCount.incrementAndGet() > MAX_HTTP_ENTRIES) {
+                val evicted = httpIdOrder.pollLast()
+                if (evicted != null) {
+                    httpById.remove(evicted)
+                    httpEntryCount.decrementAndGet()
+                }
             }
         }
 
+        snapshotDirty.set(true)
         return updated
     }
 
@@ -442,24 +456,32 @@ object AeroTrafficRepository {
         if (http != null && !http.isRequest) {
             val entryId = connLastHttpId[key]
             if (entryId != null) {
-                val target = httpDeque.firstOrNull { it.id == entryId }
-                if (target != null) {
-                    val updatedEntry = target.copy(
+                httpById.computeIfPresent(entryId) { _, target ->
+                    target.copy(
                         statusCode = http.statusCode,
                         statusReason = http.statusReason,
                         contentType = http.contentType.ifBlank { target.contentType },
                         responseHeaders = http.headers,
                         bytesSize = target.bytesSize + parsed.payloadLength.toLong()
                     )
-                    httpDeque.remove(target)
-                    httpDeque.addFirst(updatedEntry)
                 }
             }
         }
+        snapshotDirty.set(true)
     }
 
-    fun refreshSnapshots() {
+    fun refreshSnapshots(force: Boolean = false) {
         val now = System.currentTimeMillis()
+        val dirty = snapshotDirty.getAndSet(false)
+        val pcapChanged = AeroPcapWriter.packetsWritten.get() != _summary.value.pcapPacketsWritten
+        val sweepDue = (now - lastTimeoutSweepMs.get()) >= 10_000L && _summary.value.activeConnections > 0
+        if (!force && !dirty && !pcapChanged && !sweepDue) {
+            return
+        }
+        if (sweepDue || force) {
+            lastTimeoutSweepMs.set(now)
+        }
+
         // Marcar como CLOSED conexiones sin tráfico > 90s si estaban ACTIVE (atómico)
         val connsList = connectionMap.keys.mapNotNull { key ->
             connectionMap.computeIfPresent(key) { _, conn ->
@@ -489,7 +511,7 @@ object AeroTrafficRepository {
         }.sortedByDescending { it.sentBytes + it.rcvdBytes }
 
         _appStats.value = stats
-        _httpEntries.value = httpDeque.toList()
+        _httpEntries.value = httpIdOrder.mapNotNull { httpById[it] }
         _summary.value = TrafficSummary(
             totalConnections = connsList.size,
             activeConnections = connsList.count { it.status == ConnectionStatus.ACTIVE },
@@ -504,16 +526,19 @@ object AeroTrafficRepository {
 
     fun clearAll() {
         connectionMap.clear()
-        httpDeque.clear()
+        httpIdOrder.clear()
+        httpById.clear()
+        httpEntryCount.set(0)
         connLastHttpId.clear()
         ipToDomainCache.clear()
         flowUidCache.clear()
         packetSeq.set(0L)
         totalBytesCounter.set(0L)
+        snapshotDirty.set(true)
         _connections.value = emptyList()
         _appStats.value = emptyList()
         _httpEntries.value = emptyList()
-        refreshSnapshots()
+        refreshSnapshots(force = true)
     }
 
     private fun trimOldestConnections() {

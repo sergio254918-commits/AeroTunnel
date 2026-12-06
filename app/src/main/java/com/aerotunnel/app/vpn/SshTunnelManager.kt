@@ -102,6 +102,12 @@ class SshTunnelManager {
     private var socksAcceptJob: Job? = null
 
     @Volatile
+    private var socksAuthUser: String = ""
+
+    @Volatile
+    private var socksAuthPass: String = ""
+
+    @Volatile
     var localSocksPort: Int = -1
         private set
 
@@ -295,10 +301,16 @@ class SshTunnelManager {
     }
 
     @Synchronized
-    fun startLocalSocks5Server(onLog: (String) -> Unit = {}): Int {
+    fun startLocalSocks5Server(
+        authUser: String = "",
+        authPass: String = "",
+        onLog: (String) -> Unit = {}
+    ): Int {
         if (!isConnected()) return -1
         val existing = socksServerSocket
-        if (existing != null && !existing.isClosed && localSocksPort > 0) {
+        if (existing != null && !existing.isClosed && localSocksPort > 0 &&
+            socksAuthUser == authUser && socksAuthPass == authPass
+        ) {
             return localSocksPort
         }
         stopLocalSocks5Server()
@@ -309,6 +321,8 @@ class SshTunnelManager {
                 bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
             }
             socksServerSocket = server
+            socksAuthUser = authUser
+            socksAuthPass = authPass
             val port = server.localPort
             localSocksPort = port
 
@@ -324,7 +338,7 @@ class SshTunnelManager {
                     activeClientSockets.add(client)
                     val launched = AeroRelayPool.tryLaunch(scope) {
                         try {
-                            runCatching { handleSocks5Client(client) }
+                            runCatching { handleSocks5Client(client, authUser, authPass) }
                         } finally {
                             activeClientSockets.remove(client)
                             runCatching { client.close() }
@@ -336,7 +350,8 @@ class SshTunnelManager {
                     }
                 }
             }
-            onLog("[SSH-SOCKS5] Servidor RFC 1928 en 127.0.0.1:$port [OK]")
+            val authLabel = if (authUser.isNotBlank() && authPass.isNotBlank()) "RFC 1929 Auth" else "noauth"
+            onLog("[SSH-SOCKS5] Servidor RFC 1928 ($authLabel) en 127.0.0.1:$port [OK]")
             port
         }.getOrDefault(-1)
     }
@@ -353,24 +368,20 @@ class SshTunnelManager {
         socksAcceptJob = null
         socksScope?.coroutineContext?.get(Job)?.cancel()
         socksScope = null
+        socksAuthUser = ""
+        socksAuthPass = ""
         localSocksPort = -1
     }
 
-    private suspend fun handleSocks5Client(client: Socket) {
+    private suspend fun handleSocks5Client(client: Socket, expectedUser: String, expectedPass: String) {
         client.soTimeout = 15_000
         val input = DataInputStream(client.getInputStream())
         val output = client.getOutputStream()
 
-        // 1. Handshake RFC 1928: VER, NMETHODS, METHODS[]
-        val ver = input.readUnsignedByte()
-        if (ver != 0x05) return
-        val nMethods = input.readUnsignedByte()
-        if (nMethods <= 0) return
-        val methods = ByteArray(nMethods)
-        input.readFully(methods)
-        // Aceptar NO AUTH (0x00)
-        output.write(byteArrayOf(0x05, 0x00))
-        output.flush()
+        // 1. Handshake RFC 1928 (+ autenticación RFC 1929 si se configuraron credenciales de sesión)
+        if (!authenticateSocks5Client(input, output, expectedUser, expectedPass)) {
+            return
+        }
 
         // 2. Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
         val req = readSocks5ConnectRequest(input) ?: return
@@ -484,6 +495,63 @@ class SshTunnelManager {
     companion object {
         private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
 
+        internal fun authenticateSocks5Client(
+            input: DataInputStream,
+            output: OutputStream,
+            expectedUser: String,
+            expectedPass: String
+        ): Boolean {
+            val ver = input.readUnsignedByte()
+            if (ver != 0x05) return false
+            val nMethods = input.readUnsignedByte()
+            if (nMethods <= 0) return false
+            val methods = ByteArray(nMethods)
+            input.readFully(methods)
+
+            val requireAuth = expectedUser.isNotBlank() && expectedPass.isNotBlank()
+            if (!requireAuth) {
+                val offersNoAuth = methods.any { (it.toInt() and 0xFF) == 0x00 }
+                if (!offersNoAuth) {
+                    output.write(byteArrayOf(0x05, 0xFF.toByte()))
+                    output.flush()
+                    return false
+                }
+                output.write(byteArrayOf(0x05, 0x00))
+                output.flush()
+                return true
+            }
+
+            val offersUserPass = methods.any { (it.toInt() and 0xFF) == 0x02 }
+            if (!offersUserPass) {
+                output.write(byteArrayOf(0x05, 0xFF.toByte()))
+                output.flush()
+                return false
+            }
+            output.write(byteArrayOf(0x05, 0x02))
+            output.flush()
+
+            // RFC 1929 Username/Password subnegotiation
+            val subVer = input.readUnsignedByte()
+            if (subVer != 0x01) {
+                output.write(byteArrayOf(0x01, 0x01))
+                output.flush()
+                return false
+            }
+            val uLen = input.readUnsignedByte()
+            val uBytes = ByteArray(uLen)
+            input.readFully(uBytes)
+            val pLen = input.readUnsignedByte()
+            val pBytes = ByteArray(pLen)
+            input.readFully(pBytes)
+
+            val userOk = MessageDigest.isEqual(uBytes, expectedUser.toByteArray(StandardCharsets.UTF_8))
+            val passOk = MessageDigest.isEqual(pBytes, expectedPass.toByteArray(StandardCharsets.UTF_8))
+            val ok = userOk && passOk
+            output.write(byteArrayOf(0x01, if (ok) 0x00 else 0x01))
+            output.flush()
+            return ok
+        }
+
         internal fun readSocks5ConnectRequest(input: DataInputStream): Socks5ConnectRequest? {
             val reqVer = input.readUnsignedByte()
             if (reqVer != 0x05) return null
@@ -535,14 +603,25 @@ class SshTunnelManager {
             override fun close() = delegate.close()
             override fun isClosed(): Boolean = delegate.isClosed
             override fun isConnected(): Boolean = delegate.isConnected
+            override fun isBound(): Boolean = delegate.isBound
             override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
             override fun getSoTimeout(): Int = delegate.soTimeout
             override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
+            override fun getTcpNoDelay(): Boolean = delegate.tcpNoDelay
             override fun setKeepAlive(on: Boolean) { delegate.keepAlive = on }
+            override fun getKeepAlive(): Boolean = delegate.keepAlive
+            override fun setSoLinger(on: Boolean, linger: Int) { delegate.setSoLinger(on, linger) }
+            override fun getSoLinger(): Int = delegate.soLinger
+            override fun setSendBufferSize(size: Int) { delegate.sendBufferSize = size }
+            override fun getSendBufferSize(): Int = delegate.sendBufferSize
+            override fun setReceiveBufferSize(size: Int) { delegate.receiveBufferSize = size }
+            override fun getReceiveBufferSize(): Int = delegate.receiveBufferSize
             override fun getInetAddress(): InetAddress? = delegate.inetAddress
             override fun getPort(): Int = delegate.port
             override fun getLocalAddress(): InetAddress = delegate.localAddress
             override fun getLocalPort(): Int = delegate.localPort
+            override fun getRemoteSocketAddress() = delegate.remoteSocketAddress
+            override fun getLocalSocketAddress() = delegate.localSocketAddress
             override fun shutdownInput() = delegate.shutdownInput()
             override fun shutdownOutput() = delegate.shutdownOutput()
             override fun isInputShutdown(): Boolean = delegate.isInputShutdown

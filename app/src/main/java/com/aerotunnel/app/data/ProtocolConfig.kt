@@ -20,6 +20,7 @@ data class XrayTransportConfig(
     val sni: String = "",
     val allowInsecure: Boolean = false,
     val alpn: String = "h3",
+    val fingerprint: String = "chrome",
     val muxEnabled: Boolean = false,
     val muxConcurrency: Int = 8
 )
@@ -84,7 +85,9 @@ sealed interface ProtocolConfig {
         val privateKey: String = "",
         val publicKey: String = "",
         val localAddress: String = "10.66.66.2/32",
-        val reservedOrFlow: String = ""
+        val reservedOrFlow: String = "",
+        val tls: Boolean = false,
+        val network: String = "udp"
     ) : ProtocolConfig
 
     @Serializable
@@ -98,7 +101,8 @@ sealed interface ProtocolConfig {
         val portHopping: String = "",
         val upMbps: Int = 100,
         val downMbps: Int = 100,
-        val alpn: String = "h3"
+        val alpn: String = "h3",
+        val network: String = "udp"
     ) : ProtocolConfig
 
     @Serializable
@@ -166,6 +170,7 @@ fun AeroServer.toProtocolConfig(): ProtocolConfig {
         sni = sni,
         allowInsecure = allowInsecure,
         alpn = alpn,
+        fingerprint = realityFingerprint,
         muxEnabled = muxEnabled,
         muxConcurrency = muxConcurrency
     )
@@ -203,7 +208,9 @@ fun AeroServer.toProtocolConfig(): ProtocolConfig {
             privateKey = wgPrivateKey,
             publicKey = wgPublicKey,
             localAddress = wgAddress,
-            reservedOrFlow = flow
+            reservedOrFlow = flow,
+            tls = tls,
+            network = network
         )
         "HYSTERIA2" -> ProtocolConfig.Hysteria2Config(
             password = password,
@@ -214,7 +221,8 @@ fun AeroServer.toProtocolConfig(): ProtocolConfig {
             portHopping = portHopping,
             upMbps = upMbps,
             downMbps = downMbps,
-            alpn = alpn
+            alpn = alpn,
+            network = network
         )
         "XRAY_JSON" -> ProtocolConfig.XrayJsonConfig(
             rawJson = customXrayJson,
@@ -296,6 +304,7 @@ fun TypedAeroServer.toAeroServer(): AeroServer {
             sni = cfg.transport.sni,
             allowInsecure = cfg.transport.allowInsecure,
             alpn = cfg.transport.alpn,
+            realityFingerprint = cfg.transport.fingerprint,
             muxEnabled = cfg.transport.muxEnabled,
             muxConcurrency = cfg.transport.muxConcurrency
         )
@@ -357,7 +366,9 @@ fun TypedAeroServer.toAeroServer(): AeroServer {
             wgPrivateKey = cfg.privateKey,
             wgPublicKey = cfg.publicKey,
             wgAddress = cfg.localAddress,
-            flow = cfg.reservedOrFlow
+            flow = cfg.reservedOrFlow,
+            tls = cfg.tls,
+            network = cfg.network
         )
         is ProtocolConfig.Hysteria2Config -> base.copy(
             protocol = "HYSTERIA2",
@@ -369,7 +380,8 @@ fun TypedAeroServer.toAeroServer(): AeroServer {
             portHopping = cfg.portHopping,
             upMbps = cfg.upMbps,
             downMbps = cfg.downMbps,
-            alpn = cfg.alpn
+            alpn = cfg.alpn,
+            network = cfg.network
         )
         is ProtocolConfig.SshConfig -> base.copy(
             protocol = cfg.protocolTag,

@@ -106,8 +106,7 @@ dependencies {
     // Firebase BoM (gestiona las versiones compatibles automáticamente)
     implementation(platform("com.google.firebase:firebase-bom:33.9.0"))
 
-    // Analytics y Firestore (Base de datos)
-    implementation("com.google.firebase:firebase-analytics")
+    // Cloud Firestore (Base de datos opcional; sin Analytics/AD_ID)
     implementation("com.google.firebase:firebase-firestore")
 
     // Motores reales de túnel: Xray-core (VMess/VLESS/Trojan/WS/HTTPUpgrade/gRPC) + SSH (JSch)

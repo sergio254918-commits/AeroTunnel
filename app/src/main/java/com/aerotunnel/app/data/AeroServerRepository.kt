@@ -6,12 +6,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import libv2ray.Libv2ray
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import kotlin.system.measureTimeMillis
 
+@Serializable
 data class AeroServer(
     val id: String = "",
     val name: String = "",
@@ -62,7 +64,43 @@ data class AeroServer(
     val muxConcurrency: Int = 8,
     val customXrayJson: String = "",
     val slowDnsResolver: String = "1.1.1.1"
-)
+) {
+    internal fun withEncryptedSecrets(): AeroServer = copy(
+        password = AeroSecretStore.encrypt(password),
+        uuid = AeroSecretStore.encrypt(uuid),
+        wgPrivateKey = AeroSecretStore.encrypt(wgPrivateKey),
+        ovpnConfig = AeroSecretStore.encrypt(ovpnConfig),
+        obfsPassword = AeroSecretStore.encrypt(obfsPassword),
+        remoteProxyPass = AeroSecretStore.encrypt(remoteProxyPass),
+        sshPrivateKey = AeroSecretStore.encrypt(sshPrivateKey),
+        customXrayJson = AeroSecretStore.encrypt(customXrayJson)
+    )
+
+    internal fun withDecryptedSecrets(): AeroServer = copy(
+        password = AeroSecretStore.decrypt(password),
+        uuid = AeroSecretStore.decrypt(uuid),
+        wgPrivateKey = AeroSecretStore.decrypt(wgPrivateKey),
+        ovpnConfig = AeroSecretStore.decrypt(ovpnConfig),
+        obfsPassword = AeroSecretStore.decrypt(obfsPassword),
+        remoteProxyPass = AeroSecretStore.decrypt(remoteProxyPass),
+        sshPrivateKey = AeroSecretStore.decrypt(sshPrivateKey),
+        customXrayJson = AeroSecretStore.decrypt(customXrayJson)
+    )
+
+    internal fun normalized(fallbackId: String): AeroServer {
+        val cleanHost = host.trim()
+        val cleanName = name.trim().ifBlank { cleanHost }
+        return copy(
+            id = id.ifBlank { fallbackId },
+            name = cleanName,
+            host = cleanHost,
+            port = port.coerceIn(1, 65535),
+            remoteProxyPort = remoteProxyPort.coerceIn(1, 65535),
+            udpgwPort = udpgwPort.coerceIn(1, 65535),
+            muxConcurrency = muxConcurrency.coerceIn(1, 128)
+        )
+    }
+}
 
 object AeroServerRepository {
 

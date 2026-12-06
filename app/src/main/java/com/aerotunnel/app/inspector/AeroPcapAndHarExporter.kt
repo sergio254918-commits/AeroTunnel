@@ -65,6 +65,10 @@ object AeroPcapWriter {
     var isRecording: Boolean = false
         private set
 
+    @Volatile
+    var limitReached: Boolean = false
+        private set
+
     fun buildGlobalHeaderBytes(): ByteArray {
         val hdr = ByteArray(24)
         putLeInt(hdr, 0, PCAP_MAGIC_LE)
@@ -111,6 +115,7 @@ object AeroPcapWriter {
             bytesWritten.set(hdr.size.toLong())
             packetsWritten.set(0L)
             droppedPackets.set(0L)
+            limitReached = false
             isRecording = true
 
             val t = Thread({
@@ -137,6 +142,7 @@ object AeroPcapWriter {
                     }
                     val written = synchronized(outputLock) {
                         if (bytesWritten.get() + rec.size > maxFileBytes) {
+                            limitReached = true
                             false
                         } else {
                             runCatching {
@@ -170,7 +176,7 @@ object AeroPcapWriter {
     }
 
     fun writePacket(data: ByteArray, length: Int, timestampMs: Long) {
-        if (!isRecording || length <= 0) return
+        if (!isRecording || limitReached || length <= 0) return
         val q = writeQueue ?: return
         val record = buildPacketRecordBytes(data, length, timestampMs)
         if (!q.offer(record)) {
@@ -375,7 +381,20 @@ object AeroPcapOverIpServer {
 
 object AeroHarWriter {
 
-    fun toHarJson(entries: List<CapturedHttpEntry>, appVersion: String = "2.0"): String {
+    private val SENSITIVE_HEADER_NAMES = setOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token"
+    )
+
+    fun toHarJson(
+        entries: List<CapturedHttpEntry>,
+        appVersion: String = "1.0",
+        redactSensitiveHeaders: Boolean = true
+    ): String {
         return buildString {
             append("{\n")
             append("  \"log\": {\n")
@@ -398,7 +417,7 @@ object AeroHarWriter {
                 append("          \"url\": \"").append(esc(entry.url)).append("\",\n")
                 append("          \"httpVersion\": \"HTTP/1.1\",\n")
                 append("          \"cookies\": [],\n")
-                append("          \"headers\": ").append(headersArrayJson(entry.requestHeaders)).append(",\n")
+                append("          \"headers\": ").append(headersArrayJson(entry.requestHeaders, redactSensitiveHeaders)).append(",\n")
                 append("          \"queryString\": [],\n")
                 append("          \"headersSize\": -1,\n")
                 append("          \"bodySize\": ").append(entry.bytesSize).append("\n")
@@ -408,7 +427,7 @@ object AeroHarWriter {
                 append("          \"statusText\": \"").append(esc(entry.statusReason)).append("\",\n")
                 append("          \"httpVersion\": \"HTTP/1.1\",\n")
                 append("          \"cookies\": [],\n")
-                append("          \"headers\": ").append(headersArrayJson(entry.responseHeaders)).append(",\n")
+                append("          \"headers\": ").append(headersArrayJson(entry.responseHeaders, redactSensitiveHeaders)).append(",\n")
                 append("          \"content\": {\n")
                 append("            \"size\": ").append(entry.bytesSize).append(",\n")
                 append("            \"mimeType\": \"").append(esc(entry.contentType.ifBlank { "application/octet-stream" })).append("\"\n")
@@ -429,7 +448,10 @@ object AeroHarWriter {
         }
     }
 
-    private fun headersArrayJson(headers: Map<String, String>): String {
+    private fun headersArrayJson(
+        headers: Map<String, String>,
+        redactSensitiveHeaders: Boolean
+    ): String {
         if (headers.isEmpty()) return "[]"
         return buildString {
             append("[")
@@ -437,7 +459,12 @@ object AeroHarWriter {
             headers.forEach { (k, v) ->
                 if (!first) append(", ")
                 first = false
-                append("{\"name\": \"").append(esc(k)).append("\", \"value\": \"").append(esc(v)).append("\"}")
+                val safeVal = if (redactSensitiveHeaders && k.trim().lowercase(java.util.Locale.US) in SENSITIVE_HEADER_NAMES) {
+                    "[REDACTED]"
+                } else {
+                    v
+                }
+                append("{\"name\": \"").append(esc(k)).append("\", \"value\": \"").append(esc(safeVal)).append("\"}")
             }
             append("]")
         }

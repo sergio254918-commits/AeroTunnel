@@ -1,42 +1,26 @@
 package com.aerotunnel.app.network
 
 import com.aerotunnel.app.vpn.AeroVpnService
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
+import java.net.Authenticator
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.PasswordAuthentication
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.Base64
-import java.util.Collections
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
@@ -56,12 +40,14 @@ data class NetworkScanResult(
 
 object NetworkTools {
 
-    private val splitTagRegex = Regex("\\[(?:instant_|delay_)?split]", RegexOption.IGNORE_CASE)
-    private val rotateTagRegex = Regex("\\[rotate=([^\\]]+)]", RegexOption.IGNORE_CASE)
-    private val rotateCounter = AtomicInteger(0)
+    /**
+     * Alias compatible hacia el servidor proxy Wi-Fi extraído en [com.aerotunnel.app.network.AeroWifiProxyServer].
+     */
+    val AeroWifiProxyServer: com.aerotunnel.app.network.AeroWifiProxyServer =
+        com.aerotunnel.app.network.AeroWifiProxyServer
 
     fun hasDelaySplit(rawPayload: String): Boolean =
-        rawPayload.contains("[delay_split]", ignoreCase = true)
+        PayloadExpander.hasDelaySplit(rawPayload)
 
     fun expandPayload(
         rawPayload: String,
@@ -70,87 +56,14 @@ object NetworkTools {
         sniHost: String = "cdn.aerotunnel.net",
         proxyUser: String = "",
         proxyPass: String = ""
-    ): List<String> {
-        val cleanHost = serverHost.trim().ifBlank { "1.1.1.1" }
-        val callIdx = rotateCounter.getAndIncrement() and Int.MAX_VALUE
-
-        val sniCandidates = sniHost.split(";")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        val cleanSni = if (sniCandidates.isNotEmpty()) {
-            sniCandidates[callIdx % sniCandidates.size]
-        } else {
-            cleanHost
-        }
-
-        val authHeader = if (proxyUser.isNotBlank() || proxyPass.isNotBlank()) {
-            val encoded = Base64.getEncoder()
-                .encodeToString("$proxyUser:$proxyPass".toByteArray(Charsets.UTF_8))
-            "Proxy-Authorization: Basic $encoded\r\n"
-        } else {
-            ""
-        }
-        val randomToken = UUID.randomUUID().toString().replace("-", "").take(8)
-
-        val source = rawPayload.trim().ifBlank {
-            "CONNECT [host_port] [protocol][crlf]Host: [sni][crlf]Connection: Keep-Alive[crlf][crlf]"
-        }
-
-        val rotated = rotateTagRegex.replace(source) { match ->
-            val options = match.groupValues[1].split(";")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-            if (options.isEmpty()) cleanSni else options[callIdx % options.size]
-        }
-
-        val normalized = rotated
-            .replace("[crlf]\r\n", "[crlf]", ignoreCase = true)
-            .replace("[crlf]\n", "[crlf]", ignoreCase = true)
-            .replace("[lf]\r\n", "[lf]", ignoreCase = true)
-            .replace("[lf]\n", "[lf]", ignoreCase = true)
-            .replace("\r\n", "\n")
-
-        val segments = normalized.split(splitTagRegex)
-            .map { segment ->
-                segment
-                    .replace("[real_raw]", "CONNECT $cleanHost:$serverPort HTTP/1.1\r\n\r\n", ignoreCase = true)
-                    .replace("[netData]", "CONNECT $cleanHost:$serverPort HTTP/1.1", ignoreCase = true)
-                    .replace("[raw]", "CONNECT $cleanHost:$serverPort HTTP/1.1", ignoreCase = true)
-                    .replace("[ssh]", "$cleanHost:$serverPort", ignoreCase = true)
-                    .replace("[ip_port]", "$cleanHost:$serverPort", ignoreCase = true)
-                    .replace("[method]", "CONNECT", ignoreCase = true)
-                    .replace("[host_port]", "$cleanHost:$serverPort", ignoreCase = true)
-                    .replace("[host]", cleanHost, ignoreCase = true)
-                    .replace("[port]", serverPort.toString(), ignoreCase = true)
-                    .replace("[sni]", cleanSni, ignoreCase = true)
-                    .replace("[protocol]", "HTTP/1.1", ignoreCase = true)
-                    .replace("[auth]", authHeader, ignoreCase = true)
-                    .replace("[random]", randomToken, ignoreCase = true)
-                    .replace(
-                        "[ua]",
-                        "Mozilla/5.0 (Linux; Android 14; AeroTunnelPro/3.0)",
-                        ignoreCase = true
-                    )
-                    .replace("[lfcr]", "\n\r", ignoreCase = true)
-                    .replace("[crlf]", "\r\n", ignoreCase = true)
-                    .replace("[lf]", "\n", ignoreCase = true)
-                    .replace("[cr]", "\r", ignoreCase = true)
-                    .let { replaced ->
-                        if (replaced.contains("\n") && !replaced.contains("\r\n")) {
-                            replaced.replace("\n", "\r\n")
-                        } else {
-                            replaced
-                        }
-                    }
-            }
-            .filter { it.isNotEmpty() }
-
-        return if (segments.isEmpty()) {
-            listOf("CONNECT $cleanHost:$serverPort HTTP/1.1\r\nHost: $cleanSni\r\n\r\n")
-        } else {
-            segments
-        }
-    }
+    ): List<String> = PayloadExpander.expandPayload(
+        rawPayload = rawPayload,
+        serverHost = serverHost,
+        serverPort = serverPort,
+        sniHost = sniHost,
+        proxyUser = proxyUser,
+        proxyPass = proxyPass
+    )
 
     fun getLocalIpv4Addresses(): List<String> {
         val result = mutableListOf<String>()
@@ -171,398 +84,6 @@ object NetworkTools {
             }
         }
         return result.ifEmpty { listOf("lo: 127.0.0.1") }
-    }
-
-    object AeroWifiProxyServer {
-        private val _isRunning = MutableStateFlow(false)
-        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
-
-        private val _activePort = MutableStateFlow(8080)
-        val activePort: StateFlow<Int> = _activePort.asStateFlow()
-
-        private val _connectedClients = MutableStateFlow(0)
-        val connectedClients: StateFlow<Int> = _connectedClients.asStateFlow()
-
-        private val _bindAddresses = MutableStateFlow<List<String>>(emptyList())
-        val bindAddresses: StateFlow<List<String>> = _bindAddresses.asStateFlow()
-
-        private val _sessionUser = MutableStateFlow("aero")
-        val sessionUser: StateFlow<String> = _sessionUser.asStateFlow()
-
-        private val _sessionPass = MutableStateFlow("")
-        val sessionPass: StateFlow<String> = _sessionPass.asStateFlow()
-
-        @Volatile
-        private var requireAuthFlag: Boolean = true
-
-        private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
-
-        private var serverSocket: ServerSocket? = null
-        private var sessionScope: CoroutineScope? = null
-        private var acceptJob: Job? = null
-
-        private fun generateSessionPassword(): String {
-            val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
-            val rng = SecureRandom()
-            return buildString(10) {
-                repeat(10) { append(alphabet[rng.nextInt(alphabet.length)]) }
-            }
-        }
-
-        internal fun isForbiddenProxyTarget(host: String): Boolean {
-            val clean = host.trim().trim('[', ']').lowercase(Locale.US)
-            if (clean.isEmpty() ||
-                clean == "localhost" ||
-                clean.endsWith(".localhost") ||
-                clean.endsWith(".local") ||
-                clean == "0.0.0.0" ||
-                clean == "::" ||
-                clean == "::1"
-            ) {
-                return true
-            }
-            val looksLikeIpLiteral = clean.contains(':') || clean.all { it.isDigit() || it == '.' }
-            val resolved = runCatching { InetAddress.getAllByName(clean) }.getOrNull()
-            if (resolved == null) {
-                return looksLikeIpLiteral
-            }
-            return resolved.any { addr ->
-                if (addr.isLoopbackAddress ||
-                    addr.isAnyLocalAddress ||
-                    addr.isLinkLocalAddress ||
-                    addr.isSiteLocalAddress ||
-                    addr.isMulticastAddress
-                ) {
-                    return@any true
-                }
-                val bytes = addr.address
-                if (bytes.size == 4) {
-                    val b0 = bytes[0].toInt() and 0xFF
-                    val b1 = bytes[1].toInt() and 0xFF
-                    // 0.0.0.0/8 o 100.64.0.0/10 (CGNAT)
-                    b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64)
-                } else if (bytes.size == 16) {
-                    val b0 = bytes[0].toInt() and 0xFF
-                    // ULA fc00::/7
-                    (b0 and 0xFE) == 0xFC
-                } else {
-                    false
-                }
-            }
-        }
-
-        @Synchronized
-        fun start(
-            port: Int = 8080,
-            requireAuth: Boolean = true,
-            authUser: String = "aero",
-            authPass: String = "",
-            onLog: (String) -> Unit = {}
-        ): NetworkScanResult {
-            val validPort = port.coerceIn(0, 65535)
-            val existing = serverSocket
-            if (existing != null && !existing.isClosed && _isRunning.value) {
-                if (validPort == 0 || validPort == _activePort.value) {
-                    val lines = buildList {
-                        add("✓ Proxy Wi-Fi ya activo en :${_activePort.value} [OK]")
-                        if (requireAuthFlag) {
-                            add("→ Usuario: ${_sessionUser.value} • Clave: ${_sessionPass.value}")
-                        }
-                        _bindAddresses.value.forEach { add("→ Escuchando en $it:${_activePort.value}") }
-                    }
-                    return NetworkScanResult(
-                        success = true,
-                        lines = lines,
-                        targetValue = _activePort.value.toString()
-                    )
-                }
-                stop(onLog)
-            }
-
-            return try {
-                val cleanUser = authUser.trim().ifBlank { "aero" }
-                val effectivePass = if (requireAuth) authPass.trim().ifBlank { generateSessionPassword() } else ""
-                val server = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress("0.0.0.0", validPort))
-                }
-                val boundPort = server.localPort
-                val ips = getLocalIpv4Addresses().map { it.substringAfter(": ").trim() }
-
-                serverSocket = server
-                requireAuthFlag = requireAuth
-                _sessionUser.value = cleanUser
-                _sessionPass.value = effectivePass
-                _activePort.value = boundPort
-                _connectedClients.value = 0
-                _bindAddresses.value = ips
-                _isRunning.value = true
-
-                val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                sessionScope = scope
-                acceptJob = scope.launch {
-                    while (isActive && !server.isClosed) {
-                        val client = try {
-                            server.accept()
-                        } catch (_: Exception) {
-                            break
-                        }
-                        val remoteAddr = client.inetAddress
-                        if (remoteAddr == null || (!remoteAddr.isLoopbackAddress && !remoteAddr.isSiteLocalAddress)) {
-                            runCatching { client.close() }
-                            continue
-                        }
-                        activeSockets.add(client)
-                        val launched = AeroRelayPool.tryLaunch(scope) {
-                            _connectedClients.update { it + 1 }
-                            try {
-                                handleProxyClient(client)
-                            } finally {
-                                activeSockets.remove(client)
-                                _connectedClients.update { (it - 1).coerceAtLeast(0) }
-                                runCatching { client.close() }
-                            }
-                        }
-                        if (launched == null) {
-                            activeSockets.remove(client)
-                            runCatching {
-                                client.getOutputStream().write(
-                                    "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
-                                        .toByteArray(Charsets.ISO_8859_1)
-                                )
-                            }
-                            runCatching { client.close() }
-                        }
-                    }
-                }
-
-                val lines = buildList {
-                    add("✓ Proxy HTTP/CONNECT iniciado en puerto :$boundPort [OK]")
-                    if (requireAuth) {
-                        add("→ Usuario: $cleanUser • Clave: $effectivePass")
-                    }
-                    ips.forEach { ip ->
-                        add("→ Configura Proxy Wi-Fi: $ip:$boundPort")
-                    }
-                }
-                lines.forEach(onLog)
-                NetworkScanResult(
-                    success = true,
-                    lines = lines,
-                    targetValue = boundPort.toString()
-                )
-            } catch (e: Exception) {
-                _isRunning.value = false
-                val msg = "✗ No se pudo iniciar Proxy Wi-Fi en :$validPort (${e.message ?: "error"})"
-                onLog(msg)
-                NetworkScanResult(success = false, lines = listOf(msg))
-            }
-        }
-
-        @Synchronized
-        fun stop(onLog: (String) -> Unit = {}): NetworkScanResult {
-            val port = _activePort.value
-            runCatching { serverSocket?.close() }
-            serverSocket = null
-            activeSockets.forEach { sock -> runCatching { sock.close() } }
-            activeSockets.clear()
-            acceptJob?.cancel()
-            acceptJob = null
-            sessionScope?.coroutineContext?.get(Job)?.cancel()
-            sessionScope = null
-            _isRunning.value = false
-            _connectedClients.value = 0
-            _sessionPass.value = ""
-
-            val line = "Proxy Wi-Fi detenido (puerto :$port) [OK]"
-            onLog(line)
-            return NetworkScanResult(success = true, lines = listOf(line))
-        }
-
-        private fun isAuthorizedRequest(headerLines: List<String>): Boolean {
-            if (!requireAuthFlag) return true
-            val authLine = headerLines.firstOrNull {
-                it.startsWith("Proxy-Authorization:", ignoreCase = true)
-            } ?: return false
-            val authValue = authLine.substringAfter(":", "").trim()
-            if (!authValue.startsWith("Basic ", ignoreCase = true)) return false
-            val b64Token = authValue.substring(6).trim()
-            val decodedBytes = runCatching { Base64.getDecoder().decode(b64Token) }.getOrNull() ?: return false
-            val expectedBytes = "${_sessionUser.value}:${_sessionPass.value}".toByteArray(Charsets.UTF_8)
-            return MessageDigest.isEqual(decodedBytes, expectedBytes)
-        }
-
-        private suspend fun handleProxyClient(client: Socket) {
-            client.soTimeout = 15_000
-            val clientIn = client.getInputStream()
-            val clientOut = client.getOutputStream()
-
-            val headerData = AeroHttpProxyUtils.readHttpHeaderBytes(clientIn) ?: return
-            val headerEndIdx = headerData.headerEndIndex
-            val headerText = String(headerData.bytes, 0, headerEndIdx, Charsets.ISO_8859_1)
-            val lines = headerText.split("\r\n")
-            val requestLine = lines.firstOrNull()?.trim() ?: return
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return
-
-            if (!isAuthorizedRequest(lines.drop(1))) {
-                runCatching {
-                    clientOut.write(
-                        ("HTTP/1.1 407 Proxy Authentication Required\r\n" +
-                            "Proxy-Authenticate: Basic realm=\"AeroTunnel Hotshare\"\r\n" +
-                            "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
-                    )
-                    clientOut.flush()
-                }
-                return
-            }
-
-            val method = parts[0].uppercase(Locale.US)
-            val target = parts[1]
-            val version = parts.getOrElse(2) { "HTTP/1.1" }
-            val leftoverOffset = headerData.bodyStartOffset
-            val leftoverLen = (headerData.bytes.size - leftoverOffset).coerceAtLeast(0)
-            val hostHeader = lines.drop(1)
-                .firstOrNull { it.startsWith("Host:", ignoreCase = true) }
-                ?.substringAfter(":")?.trim()
-
-            val targetHostForCheck = if (method == "CONNECT") {
-                AeroHttpProxyUtils.parseHostPort(target, 443).first
-            } else {
-                AeroHttpProxyUtils.parseHttpTarget(target, hostHeader).first
-            }
-            if (isForbiddenProxyTarget(targetHostForCheck)) {
-                runCatching {
-                    clientOut.write(
-                        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
-                    )
-                    clientOut.flush()
-                }
-                return
-            }
-
-            var upstream: Socket? = null
-            try {
-                val vpnHttpPort = if (AeroVpnService.vpnState.value.isConnected) {
-                    AeroVpnService.activeLocalHttpProxyPort
-                } else {
-                    -1
-                }
-                if (vpnHttpPort > 0) {
-                    val sock = Socket().also {
-                        upstream = it
-                        activeSockets.add(it)
-                    }
-                    sock.connect(InetSocketAddress("127.0.0.1", vpnHttpPort), 8000)
-                    sock.soTimeout = 0
-                    client.soTimeout = 0
-                    val sanitizedHeader = buildString {
-                        append(requestLine).append("\r\n")
-                        lines.drop(1).forEach { hdr ->
-                            if (hdr.isNotBlank() && !hdr.startsWith("Proxy-Authorization:", ignoreCase = true)) {
-                                append(hdr).append("\r\n")
-                            }
-                        }
-                        append("\r\n")
-                    }.toByteArray(Charsets.ISO_8859_1)
-                    val upOut = sock.getOutputStream()
-                    upOut.write(sanitizedHeader)
-                    if (leftoverLen > 0) {
-                        upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
-                    }
-                    upOut.flush()
-                    relayBidirectional(client, sock)
-                } else if (method == "CONNECT") {
-                    val (host, port) = AeroHttpProxyUtils.parseHostPort(target, 443)
-                    val sock = Socket().also {
-                        upstream = it
-                        activeSockets.add(it)
-                    }
-                    sock.connect(InetSocketAddress(host, port), 8000)
-                    sock.soTimeout = 0
-                    client.soTimeout = 0
-
-                    clientOut.write(
-                        "HTTP/1.1 200 Connection Established\r\nProxy-Agent: AeroTunnel-Pro/3.0\r\n\r\n"
-                            .toByteArray(Charsets.ISO_8859_1)
-                    )
-                    clientOut.flush()
-
-                    if (leftoverLen > 0) {
-                        sock.getOutputStream().write(headerData.bytes, leftoverOffset, leftoverLen)
-                        sock.getOutputStream().flush()
-                    }
-
-                    relayBidirectional(client, sock)
-                } else {
-                    val (host, port, requestPath) = AeroHttpProxyUtils.parseHttpTarget(target, hostHeader)
-                    if (host.isBlank()) return
-
-                    val sock = Socket().also {
-                        upstream = it
-                        activeSockets.add(it)
-                    }
-                    sock.connect(InetSocketAddress(host, port), 8000)
-                    sock.soTimeout = 0
-                    client.soTimeout = 0
-
-                    val rebuilt = buildString {
-                        append("$method $requestPath $version\r\n")
-                        lines.drop(1).forEach { hdr ->
-                            if (hdr.isNotBlank() &&
-                                !hdr.startsWith("Proxy-Connection:", ignoreCase = true) &&
-                                !hdr.startsWith("Proxy-Authorization:", ignoreCase = true)
-                            ) {
-                                append("$hdr\r\n")
-                            }
-                        }
-                        append("Connection: close\r\n\r\n")
-                    }
-
-                    val upOut = sock.getOutputStream()
-                    upOut.write(rebuilt.toByteArray(Charsets.ISO_8859_1))
-                    if (leftoverLen > 0) {
-                        upOut.write(headerData.bytes, leftoverOffset, leftoverLen)
-                    }
-                    upOut.flush()
-
-                    relayBidirectional(client, sock)
-                }
-            } catch (_: Exception) {
-                runCatching {
-                    clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                    clientOut.flush()
-                }
-            } finally {
-                upstream?.let {
-                    activeSockets.remove(it)
-                    runCatching { it.close() }
-                }
-            }
-        }
-
-        private suspend fun relayBidirectional(client: Socket, upstream: Socket) = coroutineScope {
-            val clientIn = client.getInputStream()
-            val clientOut = client.getOutputStream()
-            val upIn = upstream.getInputStream()
-            val upOut = upstream.getOutputStream()
-
-            try {
-                val job1 = launch(AeroRelayPool.dispatcher) {
-                    AeroHttpProxyUtils.copyStream(clientIn, upOut)
-                    runCatching { upstream.shutdownOutput() }
-                }
-                val job2 = launch(AeroRelayPool.dispatcher) {
-                    AeroHttpProxyUtils.copyStream(upIn, clientOut)
-                    runCatching { client.shutdownOutput() }
-                }
-                job1.join()
-                job2.join()
-            } catch (_: RejectedExecutionException) {
-                runCatching { upstream.close() }
-                runCatching { client.close() }
-            }
-        }
     }
 
     private fun isValidSniHostname(host: String): Boolean {
@@ -767,6 +288,45 @@ object NetworkTools {
         )
     }
 
+    private fun ensureLoopbackProxyAuthenticator() {
+        runCatching {
+            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "")
+            Authenticator.setDefault(object : Authenticator() {
+                override fun getPasswordAuthentication(): PasswordAuthentication? {
+                    if (requestorType != RequestorType.PROXY) return null
+                    val host = requestingHost.orEmpty()
+                    val isLoopback = host == "127.0.0.1" || host == "localhost" ||
+                        requestingSite?.isLoopbackAddress == true
+                    if (!isLoopback) return null
+                    val port = requestingPort
+                    val matchesLocalVpnProxy = (port > 0) &&
+                        (port == AeroVpnService.activeLocalHttpProxyPort || port == AeroVpnService.activeLocalSocksPort)
+                    if (!matchesLocalVpnProxy) return null
+                    val user = AeroVpnService.activeLocalProxyUser
+                    val pass = AeroVpnService.activeLocalProxyPass
+                    if (user.isBlank() || pass.isBlank()) return null
+                    return PasswordAuthentication(user, pass.toCharArray())
+                }
+            })
+        }
+    }
+
+    private fun openConnectionWithOptionalLocalProxy(url: URL, proxy: Proxy): HttpURLConnection {
+        if (proxy != Proxy.NO_PROXY) {
+            ensureLoopbackProxyAuthenticator()
+        }
+        val conn = url.openConnection(proxy) as HttpURLConnection
+        if (proxy != Proxy.NO_PROXY) {
+            val user = AeroVpnService.activeLocalProxyUser
+            val pass = AeroVpnService.activeLocalProxyPass
+            if (user.isNotBlank() && pass.isNotBlank()) {
+                val b64 = Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
+                conn.setRequestProperty("Proxy-Authorization", "Basic $b64")
+            }
+        }
+        return conn
+    }
+
     suspend fun runSpeedtest(useActiveVpnProxy: Boolean = true): NetworkScanResult =
         withContext(Dispatchers.IO) {
             val logs = mutableListOf<String>()
@@ -787,8 +347,10 @@ object NetworkTools {
                 repeat(3) {
                     val sample = measureTimeMillis {
                         if (vpnHttpPort > 0) {
-                            val pingConn = URL("https://cp.cloudflare.com/generate_204")
-                                .openConnection(javaProxy) as HttpURLConnection
+                            val pingConn = openConnectionWithOptionalLocalProxy(
+                                URL("https://cp.cloudflare.com/generate_204"),
+                                javaProxy
+                            )
                             try {
                                 pingConn.requestMethod = "HEAD"
                                 pingConn.connectTimeout = 3000
@@ -810,16 +372,23 @@ object NetworkTools {
 
                 var totalBytes = 0L
                 val dlMs = measureTimeMillis {
-                    val conn = URL("https://speed.cloudflare.com/__down?bytes=500000").openConnection(javaProxy)
-                    conn.connectTimeout = 5000
-                    conn.readTimeout = 6000
-                    conn.getInputStream().use { input ->
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            totalBytes += read
+                    val conn = openConnectionWithOptionalLocalProxy(
+                        URL("https://speed.cloudflare.com/__down?bytes=500000"),
+                        javaProxy
+                    )
+                    try {
+                        conn.connectTimeout = 5000
+                        conn.readTimeout = 6000
+                        conn.getInputStream().use { input ->
+                            val buffer = ByteArray(8192)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                totalBytes += read
+                            }
                         }
+                    } finally {
+                        conn.disconnect()
                     }
                 }.coerceAtLeast(1L)
 
@@ -829,7 +398,10 @@ object NetworkTools {
                 val ulMbps = runCatching {
                     val payloadBytes = ByteArray(ulBytes) { 0x41 }
                     val ulMs = measureTimeMillis {
-                        val conn = (URL("https://speed.cloudflare.com/__up").openConnection(javaProxy) as HttpURLConnection).apply {
+                        val conn = openConnectionWithOptionalLocalProxy(
+                            URL("https://speed.cloudflare.com/__up"),
+                            javaProxy
+                        ).apply {
                             requestMethod = "POST"
                             doOutput = true
                             connectTimeout = 4500
@@ -837,9 +409,12 @@ object NetworkTools {
                             setFixedLengthStreamingMode(payloadBytes.size)
                             setRequestProperty("Content-Type", "application/octet-stream")
                         }
-                        conn.outputStream.use { it.write(payloadBytes) }
-                        runCatching { conn.inputStream.use { it.readBytes() } }
-                        conn.disconnect()
+                        try {
+                            conn.outputStream.use { it.write(payloadBytes) }
+                            runCatching { conn.inputStream.use { it.readBytes() } }
+                        } finally {
+                            conn.disconnect()
+                        }
                     }.coerceAtLeast(1L)
                     (ulBytes * 8.0) / (ulMs / 1000.0) / 1_000_000.0
                 }.getOrNull()
@@ -874,12 +449,18 @@ object NetworkTools {
         useTls: Boolean = false
     ): NetworkScanResult = withContext(Dispatchers.IO) {
         val cleanTarget = targetHost.trim()
+            .replace("\r", "")
+            .replace("\n", "")
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore("/")
         val cleanHost = cleanTarget.substringBefore(":").ifBlank { "www.google.com" }
         val effectivePort = cleanTarget.substringAfter(":", "").toIntOrNull()?.coerceIn(1, 65535) ?: port
-        val effectiveMethod = method.trim().uppercase(Locale.US).ifBlank { "HEAD" }
+        val effectiveMethod = method.trim()
+            .replace("\r", "")
+            .replace("\n", "")
+            .uppercase(Locale.US)
+            .ifBlank { "HEAD" }
         val logs = mutableListOf<String>()
 
         try {
@@ -1035,35 +616,54 @@ object NetworkTools {
                     } else {
                         Proxy.NO_PROXY
                     }
-                    val conn = (URL(cleanUrl).openConnection(proxy) as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 8000
-                        readTimeout = 8000
-                        setRequestProperty("User-Agent", "AeroTunnelPro/3.0")
-                    }
-                    try {
-                        val code = conn.responseCode
-                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                        val out = ByteArrayOutputStream()
-                        if (stream != null) {
-                            stream.use { input ->
-                                val buf = ByteArray(8192)
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    if (out.size() + read > maxBytes) {
-                                        error("Respuesta excede el límite de ${maxBytes / 1024} KB")
+                    var currentUrl = URL(cleanUrl)
+                    var redirectsLeft = 3
+                    while (true) {
+                        val targetHost = currentUrl.host.orEmpty()
+                        if (!currentUrl.protocol.equals("https", ignoreCase = true) ||
+                            AeroWifiProxyServer.isForbiddenProxyTarget(targetHost)
+                        ) {
+                            error("Destino de suscripción bloqueado por seguridad ($targetHost)")
+                        }
+                        val conn = openConnectionWithOptionalLocalProxy(currentUrl, proxy).apply {
+                            requestMethod = "GET"
+                            instanceFollowRedirects = false
+                            connectTimeout = 8000
+                            readTimeout = 8000
+                            setRequestProperty("User-Agent", "AeroTunnelPro/3.0")
+                        }
+                        try {
+                            val code = conn.responseCode
+                            if (code in setOf(301, 302, 303, 307, 308) && redirectsLeft > 0) {
+                                val loc = conn.getHeaderField("Location").orEmpty().trim()
+                                if (loc.isBlank()) error("Redirección HTTP $code sin Location")
+                                currentUrl = URL(currentUrl, loc)
+                                redirectsLeft--
+                                continue
+                            }
+                            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                            val out = ByteArrayOutputStream()
+                            if (stream != null) {
+                                stream.use { input ->
+                                    val buf = ByteArray(8192)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        if (out.size() + read > maxBytes) {
+                                            error("Respuesta excede el límite de ${maxBytes / 1024} KB")
+                                        }
+                                        out.write(buf, 0, read)
                                     }
-                                    out.write(buf, 0, read)
                                 }
                             }
+                            body = out.toString(Charsets.UTF_8.name())
+                            if (code !in 200..299) {
+                                error("HTTP $code")
+                            }
+                            break
+                        } finally {
+                            conn.disconnect()
                         }
-                        body = out.toString(Charsets.UTF_8.name())
-                        if (code !in 200..299) {
-                            error("HTTP $code")
-                        }
-                    } finally {
-                        conn.disconnect()
                     }
                 }
                 logs += "✓ Suscripción descargada (${body.length} bytes en $elapsed ms) [OK]"

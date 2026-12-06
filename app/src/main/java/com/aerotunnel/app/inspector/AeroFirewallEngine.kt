@@ -4,7 +4,6 @@ import com.aerotunnel.app.data.FirewallRule
 import com.aerotunnel.app.data.FirewallRuleType
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 data class FirewallDecision(
     val allowed: Boolean,
@@ -97,7 +96,10 @@ object AeroFirewallEngine {
     @Volatile
     private var compiledState: CompiledFirewallState = CompiledFirewallState.EMPTY
 
-    private val rules = CopyOnWriteArrayList<FirewallRule>()
+    @Volatile
+    private var rulesSnapshot: List<FirewallRule> = emptyList()
+
+    private val stateLock = Any()
     private val packageUidMap = ConcurrentHashMap<String, Int>()
 
     fun configure(
@@ -105,44 +107,68 @@ object AeroFirewallEngine {
         adBlocklistEnabled: Boolean,
         newRules: List<FirewallRule>
     ) {
-        enabled = firewallEnabled
-        adBlockEnabled = adBlocklistEnabled
-        rules.clear()
-        rules.addAll(newRules)
-        rebuildCompiledState()
+        synchronized(stateLock) {
+            enabled = firewallEnabled
+            adBlockEnabled = adBlocklistEnabled
+            rulesSnapshot = newRules.toList()
+            rebuildCompiledStateLocked()
+        }
     }
 
     fun updateRules(newRules: List<FirewallRule>) {
-        rules.clear()
-        rules.addAll(newRules)
-        rebuildCompiledState()
+        synchronized(stateLock) {
+            rulesSnapshot = newRules.toList()
+            rebuildCompiledStateLocked()
+        }
     }
 
-    fun currentRules(): List<FirewallRule> = rules.toList()
+    fun currentRules(): List<FirewallRule> = rulesSnapshot
 
     fun setPackageUidMapping(pkg: String, uid: Int) {
         if (pkg.isNotBlank() && uid >= 0) {
-            packageUidMap[pkg.trim().lowercase(Locale.US)] = uid
-            if (rules.any { it.enabled && it.type == FirewallRuleType.APP }) {
-                rebuildCompiledState()
+            synchronized(stateLock) {
+                packageUidMap[pkg.trim().lowercase(Locale.US)] = uid
+                if (rulesSnapshot.any { it.enabled && it.type == FirewallRuleType.APP }) {
+                    rebuildCompiledStateLocked()
+                }
+            }
+        }
+    }
+
+    fun setPackageUidMappings(mappings: Map<String, Int>) {
+        if (mappings.isEmpty()) return
+        synchronized(stateLock) {
+            var changed = false
+            mappings.forEach { (pkg, uid) ->
+                if (pkg.isNotBlank() && uid >= 0) {
+                    val norm = pkg.trim().lowercase(Locale.US)
+                    if (packageUidMap.put(norm, uid) != uid) {
+                        changed = true
+                    }
+                }
+            }
+            if (changed && rulesSnapshot.any { it.enabled && it.type == FirewallRuleType.APP }) {
+                rebuildCompiledStateLocked()
             }
         }
     }
 
     fun clearPackageUidMap() {
-        packageUidMap.clear()
-        if (rules.any { it.enabled && it.type == FirewallRuleType.APP }) {
-            rebuildCompiledState()
+        synchronized(stateLock) {
+            packageUidMap.clear()
+            if (rulesSnapshot.any { it.enabled && it.type == FirewallRuleType.APP }) {
+                rebuildCompiledStateLocked()
+            }
         }
     }
 
-    private fun rebuildCompiledState() {
+    private fun rebuildCompiledStateLocked() {
         val pkgMap = HashMap<String, String>()
         val uidMap = HashMap<Int, String>()
         val domMap = HashMap<String, String>()
         val ips = ArrayList<CompiledIpRule>()
 
-        for (rule in rules) {
+        for (rule in rulesSnapshot) {
             if (!rule.enabled) continue
             val valStr = rule.value.trim()
             if (valStr.isEmpty()) continue
@@ -410,7 +436,7 @@ object AeroFirewallEngine {
     fun getBlockedDomains(): List<String> {
         val set = LinkedHashSet<String>()
         if (enabled) {
-            rules.filter { it.enabled && it.type == FirewallRuleType.DOMAIN }
+            rulesSnapshot.filter { it.enabled && it.type == FirewallRuleType.DOMAIN }
                 .mapNotNull { it.value.trim().removePrefix("*.").removePrefix(".").takeIf { s -> s.isNotEmpty() } }
                 .forEach { set += "domain:$it" }
         }
@@ -422,7 +448,7 @@ object AeroFirewallEngine {
 
     fun getBlockedIps(): List<String> {
         if (!enabled) return emptyList()
-        return rules.filter { it.enabled && it.type == FirewallRuleType.IP_CIDR }
+        return rulesSnapshot.filter { it.enabled && it.type == FirewallRuleType.IP_CIDR }
             .mapNotNull { it.value.trim().takeIf { s -> s.isNotEmpty() } }
             .distinct()
     }
