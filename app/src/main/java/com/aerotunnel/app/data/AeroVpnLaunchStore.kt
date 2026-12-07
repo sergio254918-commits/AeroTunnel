@@ -36,7 +36,8 @@ data class VpnLaunchConfig(
     val recordPcap: Boolean = false,
     val pcapOverIpEnabled: Boolean = false,
     val pcapOverIpPort: Int = 1234,
-    val maskSensitiveLogs: Boolean = false
+    val maskSensitiveLogs: Boolean = false,
+    val expiryDate: String = ""
 )
 
 object AeroVpnLaunchStore {
@@ -98,7 +99,8 @@ object AeroVpnLaunchStore {
             recordPcap = profile.recordPcap,
             pcapOverIpEnabled = profile.pcapOverIpEnabled,
             pcapOverIpPort = profile.pcapOverIpPort,
-            maskSensitiveLogs = profile.isLocked || profile.lockServer || profile.lockProxy || profile.lockSni
+            maskSensitiveLogs = profile.isLocked || profile.lockServer || profile.lockProxy || profile.lockSni,
+            expiryDate = profile.expiryDate
         )
     }
 
@@ -113,15 +115,19 @@ object AeroVpnLaunchStore {
     fun buildFromSavedPrefs(context: Context): VpnLaunchConfig? {
         val prefs = AeroPrefs(context)
         val profile = prefs.loadProfile()
-        val servers = (AeroServerRepository.defaultServers + prefs.loadCustomServers()).distinctBy { it.id }
+        val servers = (prefs.loadCachedRemoteServers() + prefs.loadCustomServers()).distinctBy { it.id }
         return buildAlwaysOnConfig(profile, servers)
     }
 
     @Synchronized
-    fun saveLaunchConfig(context: Context, config: VpnLaunchConfig): String {
+    fun saveLaunchConfig(context: Context, config: VpnLaunchConfig): String? {
         val launchId = UUID.randomUUID().toString()
         val encoded = encode(config)
-        val encrypted = AeroSecretStore.encrypt(encoded)
+        val encrypted = try {
+            AeroSecretStore.encrypt(encoded)
+        } catch (_: SecretStorageException) {
+            return null
+        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LAUNCH_ID, launchId)

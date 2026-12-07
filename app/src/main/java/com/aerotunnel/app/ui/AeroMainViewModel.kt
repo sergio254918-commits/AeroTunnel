@@ -74,6 +74,8 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
     private val prefs = AeroPrefs(application)
     private var debouncePersistJob: Job? = null
+    @Volatile
+    private var pendingArgExportPassword: String? = null
 
     private val _uiState = MutableStateFlow(AeroUiState(isInitializing = true))
     val uiState: StateFlow<AeroUiState> = _uiState.asStateFlow()
@@ -108,6 +110,11 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
             val loadedRemote = AeroServerRepository.syncServersFromFirestore { msg -> addLog(msg) }
             if (loadedRemote.isNotEmpty()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (!prefs.saveCachedRemoteServers(loadedRemote)) {
+                        addLog("[Seguridad] No se pudo cifrar caché local de nodos remotos en Keystore.")
+                    }
+                }
                 _uiState.update { state ->
                     val previousId = state.servers.getOrNull(state.profile.serverIndex)?.id
                     val combined = (loadedRemote + state.customServers).distinctBy { it.id }
@@ -143,14 +150,15 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
 
     private fun loadInitialPersistedState(): LoadedPersistedState {
         val savedProfile = prefs.loadProfile()
+        val cachedRemote = prefs.loadCachedRemoteServers()
         val custom = prefs.loadCustomServers()
         val rules = prefs.loadFirewallRules()
-        val importedLocked = prefs.isImportedProfileLocked() || savedProfile.isLocked
-        val combined = (AeroServerRepository.defaultServers + custom).distinctBy { it.id }
+        val importedLocked = prefs.isImportedProfileLocked()
+        val combined = (cachedRemote + custom).distinctBy { it.id }
         val boundedIndex = if (combined.isEmpty()) 0 else savedProfile.serverIndex.coerceIn(0, combined.lastIndex)
         val effectiveProfile = savedProfile.copy(serverIndex = boundedIndex)
         return LoadedPersistedState(
-            remoteServers = AeroServerRepository.defaultServers,
+            remoteServers = cachedRemote,
             customServers = custom,
             profile = effectiveProfile,
             firewallRules = rules,
@@ -208,13 +216,17 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             debouncePersistJob?.cancel()
             debouncePersistJob = viewModelScope.launch(Dispatchers.IO) {
                 delay(250L)
-                prefs.saveProfile(_uiState.value.profile)
+                if (!prefs.saveProfile(_uiState.value.profile)) {
+                    addLog("[Seguridad] Error cifrando perfil con AndroidKeyStore.")
+                }
             }
         } else {
             debouncePersistJob?.cancel()
             val snapshot = _uiState.value.profile
             viewModelScope.launch(Dispatchers.IO) {
-                prefs.saveProfile(snapshot)
+                if (!prefs.saveProfile(snapshot)) {
+                    addLog("[Seguridad] Error cifrando perfil con AndroidKeyStore.")
+                }
             }
         }
     }
@@ -276,12 +288,13 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun addCustomServer(newSrv: AeroServer): AeroServer {
+        val safeSrv = newSrv.copy(allowInsecure = false)
         val nextState = _uiState.updateAndGet { state ->
-            val updatedCustom = state.customServers + newSrv
+            val updatedCustom = state.customServers + safeSrv
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
             val nextProfile = if (canModifyServer(state.profile)) {
-                val nextIdx = combined.indexOfFirst { it.id == newSrv.id }.coerceAtLeast(0)
-                syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), newSrv)
+                val nextIdx = combined.indexOfFirst { it.id == safeSrv.id }.coerceAtLeast(0)
+                syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), safeSrv)
             } else {
                 state.profile
             }
@@ -292,21 +305,24 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            prefs.saveCustomServers(nextState.customServers)
-            prefs.saveProfile(nextState.profile)
+            if (!prefs.saveCustomServers(nextState.customServers) || !prefs.saveProfile(nextState.profile)) {
+                addLog("[Seguridad] Error cifrando nodo personalizado con AndroidKeyStore.")
+            }
         }
-        return newSrv
+        return safeSrv
     }
 
     fun importBatchServers(newList: List<AeroServer>, selectFirst: Boolean = true) {
         if (newList.isEmpty()) return
+        val hadInsecureRequest = newList.any { it.allowInsecure }
+        val safeList = newList.map { it.copy(allowInsecure = false) }
         val nextState = _uiState.updateAndGet { state ->
             val existingMap = state.customServers.associateBy { it.id }.toMutableMap()
-            newList.forEach { existingMap[it.id] = it }
+            safeList.forEach { existingMap[it.id] = it }
             val updatedCustom = existingMap.values.toList()
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
             val nextProfile = if (selectFirst && canModifyServer(state.profile)) {
-                val first = newList.first()
+                val first = safeList.first()
                 val nextIdx = combined.indexOfFirst { it.id == first.id }.coerceAtLeast(0)
                 syncEcosystemAndModeForServer(state.profile.copy(serverIndex = nextIdx), first)
             } else {
@@ -319,17 +335,19 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            prefs.saveCustomServers(nextState.customServers)
-            prefs.saveProfile(nextState.profile)
+            if (!prefs.saveCustomServers(nextState.customServers) || !prefs.saveProfile(nextState.profile)) {
+                addLog("[Seguridad] Error cifrando nodos importados con AndroidKeyStore.")
+            }
         }
-        addLog("[Nodos] ${newList.size} nodo(s) guardados en catálogo local [OK]")
-        val insecureCount = newList.count { it.allowInsecure }
-        if (insecureCount > 0) {
-            addLog("[Seguridad] Advertencia: $insecureCount nodo(s) importado(s) tienen allowInsecure=true (TLS sin validar).")
+        addLog("[Nodos] ${safeList.size} nodo(s) guardados en catálogo local [OK]")
+        if (hadInsecureRequest) {
+            addLog("[Seguridad] Nodo(s) con allowInsecure=true forzados a TLS estricto (allowInsecure=false).")
         }
     }
 
-    fun deleteCustomServer(toDelete: AeroServer) {
+    fun deleteCustomServer(toDelete: AeroServer): Boolean {
+        val currentState = _uiState.value
+        if (!canModifyServer(currentState.profile)) return false
         val nextState = _uiState.updateAndGet { state ->
             val updatedCustom = state.customServers.filterNot { it.id == toDelete.id }
             val combined = (state.remoteServers + updatedCustom).distinctBy { it.id }
@@ -345,6 +363,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             prefs.saveProfile(nextState.profile)
         }
         addLog("[Nodos] Nodo eliminado: ${toDelete.name}")
+        return true
     }
 
     fun updatePayload(generated: String): Boolean {
@@ -520,7 +539,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             addLog("[Nota del autor] ${imported.authorNote}")
         }
         if (imported.embeddedServer?.allowInsecure == true) {
-            addLog("[Seguridad] Advertencia: el nodo del perfil tiene allowInsecure=true (TLS sin validar).")
+            addLog("[Seguridad] El nodo del perfil solicitaba allowInsecure=true; forzado a TLS estricto (allowInsecure=false).")
         }
         return true
     }
@@ -645,6 +664,16 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
         addLog("[SSH TOFU] Huellas de servidores conocidas borradas [OK]")
     }
 
+    fun setPendingArgExportPassword(password: String?) {
+        pendingArgExportPassword = password
+    }
+
+    fun consumePendingArgExportPassword(): String {
+        val pwd = pendingArgExportPassword ?: ""
+        pendingArgExportPassword = null
+        return pwd
+    }
+
     fun buildExportArgJson(exportPassword: String = ""): String {
         val state = _uiState.value
         return state.profile.copy(embeddedServer = state.activeServer).toArgJson(exportPassword = exportPassword)
@@ -653,8 +682,9 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
     fun exportCurrentProfileArg(exportPassword: String = ""): Pair<File, String> {
         val state = _uiState.value
         val profileWithServer = state.profile.copy(embeddedServer = state.activeServer)
-        val file = prefs.exportArgFile(profileWithServer, exportPassword = exportPassword)
-        return file to profileWithServer.toArgJson(exportPassword = exportPassword)
+        val payload = profileWithServer.toArgJson(exportPassword = exportPassword)
+        val file = prefs.writeExportedArgRaw(payload)
+        return file to payload
     }
 
     fun readLocalArgRaw(): String? =
@@ -668,7 +698,12 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
         if (isVpnConnected) {
             if (enabled) {
                 val ctx: Context = getApplication()
-                val pcapFile = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "aerotunnel_capture.pcap")
+                val capturesDir = File(ctx.filesDir, "captures").apply { mkdirs() }
+                val pcapFile = File(capturesDir, "aerotunnel_capture.pcap")
+                runCatching {
+                    ctx.getExternalFilesDir(null)?.let { File(it, "aerotunnel_capture.pcap") }
+                        ?.takeIf { it.exists() }?.delete()
+                }
                 AeroPcapWriter.start(pcapFile)
                 addLog("[PCAP] Grabando en ${pcapFile.name} [OK]")
                 return !AeroVpnService.vpnState.value.tapBridgeActive
@@ -707,12 +742,17 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
         return AeroVpnLaunchStore.buildLaunchConfig(state.profile, state.activeServer)
     }
 
-    fun saveLaunchConfigAndGetId(): String =
-        AeroVpnLaunchStore.saveLaunchConfig(getApplication(), buildLaunchConfig())
+    fun saveLaunchConfigAndGetId(): String? {
+        val launchId = AeroVpnLaunchStore.saveLaunchConfig(getApplication(), buildLaunchConfig())
+        if (launchId == null) {
+            addLog("[Seguridad] Error al cifrar la configuración de lanzamiento VPN en AndroidKeyStore.")
+        }
+        return launchId
+    }
 
     companion object {
         internal fun isProfileLockReadOnly(profile: AeroProfile, isImportedLocked: Boolean): Boolean =
-            profile.isLocked || isImportedLocked
+            isImportedLocked
 
         internal fun canModifyServer(profile: AeroProfile): Boolean =
             !(profile.isLocked || profile.lockServer)

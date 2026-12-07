@@ -1,6 +1,7 @@
 package com.aerotunnel.app.data
 
 import com.aerotunnel.app.vpn.XrayConfigBuilder
+import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
@@ -95,6 +96,7 @@ data class AeroServer(
             name = cleanName,
             host = cleanHost,
             port = port.coerceIn(1, 65535),
+            allowInsecure = false,
             remoteProxyPort = remoteProxyPort.coerceIn(1, 65535),
             udpgwPort = udpgwPort.coerceIn(1, 65535),
             muxConcurrency = muxConcurrency.coerceIn(1, 128)
@@ -116,6 +118,11 @@ object AeroServerRepository {
 
     suspend fun syncServersFromFirestore(onLog: (String) -> Unit): List<AeroServer> = withContext(Dispatchers.IO) {
         return@withContext try {
+            val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+            if (!firebaseReady) {
+                onLog("[Firestore] Firebase no configurado o desconectado; usando catálogo local [OK]")
+                return@withContext emptyList()
+            }
             val db = FirebaseFirestore.getInstance()
             val snapshot = withTimeoutOrNull(4500L) {
                 db.collection("aerotunnel_servers").get().await()

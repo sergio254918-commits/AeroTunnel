@@ -16,5 +16,14 @@ jobs:
           distribution: temurin
           java-version: 25
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run Unit Tests, Lint, Debug/Release APK & AndroidTest Compilation
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease compileDebugAndroidTestKotlin --no-daemon
+      - name: Run Unit Tests, Lint, Debug/Release APK/AAB & AndroidTest Compilation
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease bundleRelease compileDebugAndroidTestKotlin --no-daemon
+      - name: Upload Lint & Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore

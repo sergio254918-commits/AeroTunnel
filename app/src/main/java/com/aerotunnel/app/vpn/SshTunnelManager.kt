@@ -63,18 +63,32 @@ internal class TofuHostKeyRepository(
         if (key == null || key.isEmpty()) return HostKeyRepository.NOT_INCLUDED
         val digest = MessageDigest.getInstance("SHA-256").digest(key)
         val fp = Base64.getEncoder().encodeToString(digest)
-        val saved = store.getFingerprint(expectedHostPort)
+        val keyType = SshTunnelManager.extractSshKeyType(key)
+        val scopedKeyId = if (keyType != null) "$expectedHostPort|$keyType" else expectedHostPort
+        val savedScoped = store.getFingerprint(scopedKeyId)
+        val savedLegacy = if (keyType != null) store.getFingerprint(expectedHostPort) else null
         val displayTarget = if (maskHostInLogs) "🔒 [Protegido]" else expectedHostPort
+        val typeLabel = if (keyType != null) " ($keyType)" else ""
         return when {
-            saved == null -> {
-                store.saveFingerprint(expectedHostPort, fp)
-                onLog("[SSH] Huella del servidor registrada (TOFU) [$displayTarget]: SHA256:$fp")
+            savedScoped != null -> {
+                if (savedScoped == fp) {
+                    HostKeyRepository.OK
+                } else {
+                    onLog("✗ [SSH] ALERTA MITM: la huella del host $displayTarget$typeLabel cambió. Conexión rechazada.")
+                    HostKeyRepository.CHANGED
+                }
+            }
+            savedLegacy != null -> {
+                store.saveFingerprint(scopedKeyId, fp)
+                if (savedLegacy != fp) {
+                    onLog("[SSH] Huella del servidor registrada (TOFU) [$displayTarget$typeLabel]: SHA256:$fp")
+                }
                 HostKeyRepository.OK
             }
-            saved == fp -> HostKeyRepository.OK
             else -> {
-                onLog("✗ [SSH] ALERTA MITM: la huella del host $displayTarget cambió. Conexión rechazada.")
-                HostKeyRepository.CHANGED
+                store.saveFingerprint(scopedKeyId, fp)
+                onLog("[SSH] Huella del servidor registrada (TOFU) [$displayTarget$typeLabel]: SHA256:$fp")
+                HostKeyRepository.OK
             }
         }
     }
@@ -494,6 +508,18 @@ class SshTunnelManager {
 
     companion object {
         private val HTTP_SUCCESS_STATUS_REGEX = Regex("^HTTP/\\S+\\s+(101|200)\\b", RegexOption.IGNORE_CASE)
+        private val SSH_KEY_TYPE_REGEX = Regex("^(?:ssh|ecdsa|rsa|sk)-[a-z0-9._@-]+$")
+
+        internal fun extractSshKeyType(key: ByteArray): String? {
+            if (key.size < 8) return null
+            val len = ((key[0].toInt() and 0xFF) shl 24) or
+                ((key[1].toInt() and 0xFF) shl 16) or
+                ((key[2].toInt() and 0xFF) shl 8) or
+                (key[3].toInt() and 0xFF)
+            if (len !in 3..64 || 4 + len > key.size) return null
+            val candidate = String(key, 4, len, StandardCharsets.US_ASCII)
+            return candidate.takeIf { SSH_KEY_TYPE_REGEX.matches(it) }
+        }
 
         internal fun authenticateSocks5Client(
             input: DataInputStream,

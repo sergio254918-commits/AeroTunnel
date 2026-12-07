@@ -391,8 +391,8 @@ fun SettingsScreen(
                 }
             }
         } else {
-            // Perfil .ARG v5 AES-256-GCM
-            val readOnlyLocked = isLocked || isImportedLocked
+            // Perfil .ARG v6 PBKDF2 + AES-256-GCM
+            val readOnlyLocked = isImportedLocked
             if (readOnlyLocked) {
                 AeroGlassCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -421,8 +421,8 @@ fun SettingsScreen(
                 }
             } else {
                 AeroSettingToggleCard(
-                    title = "Bloquear Perfil .ARG v5 (AES-256-GCM)",
-                    subtitle = "Cifra Payload, Servidor, Proxy y SNI al exportar (.arg)",
+                    title = "Bloquear Perfil .ARG v6 (PBKDF2 + AES-256-GCM)",
+                    subtitle = "Cifra Payload, Servidor, Proxy y SNI con contraseña al exportar (.arg v6)",
                     checked = isLocked,
                     onCheckedChange = onToggleLockProfile
                 )

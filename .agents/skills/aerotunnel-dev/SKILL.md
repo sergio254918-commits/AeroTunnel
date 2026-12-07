@@ -27,6 +27,6 @@ Lee `AGENTS.md` en la raíz antes de explorar archivos. No releas archivos compl
 
 ## Verificación en 1 Comando
 ```bash
-./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease compileDebugAndroidTestKotlin --no-daemon
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease bundleRelease compileDebugAndroidTestKotlin --no-daemon
 ```
 Al finalizar cambios estructurales o de pruebas, actualiza `AGENTS.md`.

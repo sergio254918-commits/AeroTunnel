@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import com.aerotunnel.app.data.AeroPrefs
+import com.aerotunnel.app.data.AeroProfile
 import com.aerotunnel.app.data.AeroServer
 import com.aerotunnel.app.data.AeroVpnLaunchStore
 import com.aerotunnel.app.data.VpnLaunchConfig
@@ -28,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -274,6 +276,14 @@ class AeroVpnService : VpnService() {
                 requestStopVpnTunnel(msg, isError = true, stopService = true)
                 return@launch
             }
+            if (AeroProfile(expiryDate = launchCfg.expiryDate).isExpired()) {
+                requestStopVpnTunnel(
+                    "✗ El perfil .arg expiró el ${launchCfg.expiryDate}.",
+                    isError = true,
+                    stopService = true
+                )
+                return@launch
+            }
 
             val config = toTunnelConnectConfig(launchCfg)
             activeConnectConfig = config
@@ -439,7 +449,12 @@ class AeroVpnService : VpnService() {
         }
 
         if (recordPcap) {
-            val pcapFile = File(getExternalFilesDir(null) ?: filesDir, "aerotunnel_capture.pcap")
+            val capturesDir = File(filesDir, "captures").apply { mkdirs() }
+            val pcapFile = File(capturesDir, "aerotunnel_capture.pcap")
+            runCatching {
+                getExternalFilesDir(null)?.let { File(it, "aerotunnel_capture.pcap") }
+                    ?.takeIf { it.exists() }?.delete()
+            }
             val okPcap = AeroPcapWriter.start(pcapFile)
             emitLog(
                 if (okPcap) "[PCAP] Grabación iniciada en ${pcapFile.name} [OK]"
@@ -1250,7 +1265,13 @@ class AeroVpnService : VpnService() {
         monitorJob = null
         serviceScope.cancel()
         lifecycleExecutor.execute {
-            runCatching { cleanupTunnelResources(unregisterWatcher = true) }
+            runCatching {
+                runBlocking {
+                    lifecycleMutex.withLock {
+                        cleanupTunnelResources(unregisterWatcher = true, stopHotshare = true)
+                    }
+                }
+            }
             lifecycleScope.cancel()
             lifecycleExecutor.shutdown()
         }

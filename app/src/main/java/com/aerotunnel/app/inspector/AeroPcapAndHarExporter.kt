@@ -387,8 +387,66 @@ object AeroHarWriter {
         "cookie",
         "set-cookie",
         "x-api-key",
-        "x-auth-token"
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-session-token",
+        "x-access-token",
+        "api-key",
+        "apikey",
+        "x-secret",
+        "x-token",
+        "token"
     )
+
+    private val SENSITIVE_QUERY_PARAM_NAMES = setOf(
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "apikey",
+        "api_key",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+        "sessionid",
+        "sid",
+        "jwt",
+        "sig",
+        "signature",
+        "code",
+        "credential",
+        "client_secret"
+    )
+
+    internal fun redactUrlQuerySecrets(url: String): String {
+        val qIdx = url.indexOf('?')
+        if (qIdx < 0) return url
+        val fragIdx = url.indexOf('#', qIdx + 1)
+        val base = url.substring(0, qIdx)
+        val query = if (fragIdx >= 0) url.substring(qIdx + 1, fragIdx) else url.substring(qIdx + 1)
+        val fragment = if (fragIdx >= 0) url.substring(fragIdx) else ""
+        if (query.isEmpty()) return url
+        val redactedQuery = query.split('&').joinToString("&") { part ->
+            val eqIdx = part.indexOf('=')
+            if (eqIdx <= 0) {
+                part
+            } else {
+                val rawKey = part.substring(0, eqIdx)
+                val normKey = rawKey.trim().lowercase(java.util.Locale.US)
+                if (normKey in SENSITIVE_QUERY_PARAM_NAMES) {
+                    "$rawKey=[REDACTED]"
+                } else {
+                    part
+                }
+            }
+        }
+        return "$base?$redactedQuery$fragment"
+    }
 
     fun toHarJson(
         entries: List<CapturedHttpEntry>,
@@ -413,8 +471,9 @@ object AeroHarWriter {
                 append("        \"time\": 0,\n")
                 append("        \"serverIPAddress\": \"").append(esc(entry.dstIp)).append("\",\n")
                 append("        \"request\": {\n")
+                val safeUrl = if (redactSensitiveHeaders) redactUrlQuerySecrets(entry.url) else entry.url
                 append("          \"method\": \"").append(esc(entry.method.ifBlank { "GET" })).append("\",\n")
-                append("          \"url\": \"").append(esc(entry.url)).append("\",\n")
+                append("          \"url\": \"").append(esc(safeUrl)).append("\",\n")
                 append("          \"httpVersion\": \"HTTP/1.1\",\n")
                 append("          \"cookies\": [],\n")
                 append("          \"headers\": ").append(headersArrayJson(entry.requestHeaders, redactSensitiveHeaders)).append(",\n")

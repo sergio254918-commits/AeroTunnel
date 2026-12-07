@@ -122,8 +122,8 @@ private fun AeroTunnelAppContent(
     val scope = rememberCoroutineScope()
     val profile = uiState.profile
     var pendingExportAction by remember { mutableStateOf<String?>(null) }
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
     var pendingImportRaw by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var argCryptoBusy by remember { mutableStateOf(false) }
 
     BackHandler(enabled = uiState.activeSubScreen != AeroSubScreen.NONE) {
         vm?.setSubScreen(AeroSubScreen.NONE)
@@ -154,6 +154,14 @@ private fun AeroTunnelAppContent(
         scope.launch {
             val launchId = withContext(Dispatchers.IO) {
                 currentVm.saveLaunchConfigAndGetId()
+            }
+            if (launchId == null) {
+                Toast.makeText(
+                    context,
+                    "Error de seguridad: AndroidKeyStore no pudo cifrar el perfil",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
             }
             val intent = Intent(context, AeroVpnService::class.java).apply {
                 action = AeroVpnService.ACTION_CONNECT
@@ -229,20 +237,20 @@ private fun AeroTunnelAppContent(
     val exportArgFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val exportPwd = pendingExportPassword ?: ""
-        pendingExportPassword = null
-        if (uri != null && vm != null) {
+        val currentVm = vm
+        val exportPwd = currentVm?.consumePendingArgExportPassword().orEmpty()
+        if (uri != null && currentVm != null) {
             scope.launch {
                 val savedOk = withContext(Dispatchers.IO) {
                     runCatching {
-                        val payloadJson = vm.buildExportArgJson(exportPassword = exportPwd)
+                        val payloadJson = currentVm.buildExportArgJson(exportPassword = exportPwd)
                         context.contentResolver.openOutputStream(uri)?.use { stream ->
                             stream.write(payloadJson.toByteArray(Charsets.UTF_8))
                         } != null
                     }.getOrDefault(false)
                 }
                 if (savedOk) {
-                    vm.addLog("[Perfil .arg] Archivo exportado en almacenamiento del dispositivo [OK]")
+                    currentVm.addLog("[Perfil .arg] Archivo exportado en almacenamiento del dispositivo [OK]")
                     Toast.makeText(context, "Archivo .arg guardado", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(context, "No se pudo guardar el archivo .arg", Toast.LENGTH_SHORT).show()
@@ -305,7 +313,10 @@ private fun AeroTunnelAppContent(
         if (uri != null) {
             scope.launch {
                 val entries = AeroTrafficRepository.httpEntries.value
-                val harText = AeroHarWriter.toHarJson(entries, "2.0")
+                val appVersion = runCatching {
+                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                }.getOrNull().orEmpty().ifBlank { "1.1.0" }
+                val harText = AeroHarWriter.toHarJson(entries, appVersion)
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
                         context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -412,6 +423,10 @@ private fun AeroTunnelAppContent(
                                         val status = AeroVpnService.vpnState.value
                                         if (status.isConnected || status.isConnecting) {
                                             stopVpnService()
+                                        } else if (profile.isExpired()) {
+                                            val msg = "[Perfil .arg] Conexión bloqueada: el perfil expiró el ${profile.expiryDate}"
+                                            vm?.addLog(msg)
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                         } else if (uiState.activeServer == null && profile.connectionMode != "LOCAL_INSPECTOR") {
                                             Toast.makeText(
                                                 context,
@@ -672,12 +687,12 @@ private fun AeroTunnelAppContent(
                                         vm?.updateProfile { it.copy(dnsMode = mode) }
                                     },
                                     onImportServers = { importedList ->
+                                        val hadInsecure = importedList.any { it.allowInsecure }
                                         vm?.importBatchServers(importedList, selectFirst = true)
-                                        val insecureCount = importedList.count { it.allowInsecure }
-                                        if (insecureCount > 0) {
+                                        if (hadInsecure) {
                                             Toast.makeText(
                                                 context,
-                                                "Aviso: $insecureCount nodo(s) con TLS sin validación (allowInsecure)",
+                                                "Aviso: nodos con allowInsecure fueron forzados a TLS estricto",
                                                 Toast.LENGTH_LONG
                                             ).show()
                                         }
@@ -845,7 +860,7 @@ private fun AeroTunnelAppContent(
                                         if (currentVm != null && currentVm.uiState.value.profile.hasAnyLock()) {
                                             pendingExportAction = "file"
                                         } else {
-                                            pendingExportPassword = ""
+                                            currentVm?.setPendingArgExportPassword(null)
                                             exportArgFileLauncher.launch("aerotunnel_profile.arg")
                                         }
                                     },
@@ -903,24 +918,28 @@ private fun AeroTunnelAppContent(
                 vm?.addCustomServer(newSrv)
                 vm?.addLog("[Nodos] Nodo ${newSrv.protocol} agregado en almacenamiento local: ${newSrv.name} (${newSrv.host}:${newSrv.port}) [OK]")
                 if (newSrv.allowInsecure) {
-                    vm?.addLog("[Seguridad] Advertencia: ${newSrv.name} tiene allowInsecure=true (TLS sin validar).")
-                    Toast.makeText(context, "Aviso: nodo con TLS sin validación (allowInsecure)", Toast.LENGTH_LONG).show()
+                    vm?.addLog("[Seguridad] ${newSrv.name} solicitaba allowInsecure=true; forzado a TLS estricto.")
+                    Toast.makeText(context, "TLS estricto aplicado (allowInsecure deshabilitado)", Toast.LENGTH_LONG).show()
                 }
                 reconnectIfActive("nuevo nodo ${newSrv.name}")
             },
             onImportMultipleServers = { importedBatch ->
+                val hadInsecure = importedBatch.any { it.allowInsecure }
                 vm?.importBatchServers(importedBatch, selectFirst = true)
-                val insecureCount = importedBatch.count { it.allowInsecure }
-                if (insecureCount > 0) {
+                if (hadInsecure) {
                     Toast.makeText(
                         context,
-                        "Aviso: $insecureCount nodo(s) con TLS sin validación (allowInsecure)",
+                        "Aviso: nodos con allowInsecure fueron forzados a TLS estricto",
                         Toast.LENGTH_LONG
                     ).show()
                 }
                 reconnectIfActive("nodos importados")
             },
-            onDeleteCustomServer = { toDelete -> vm?.deleteCustomServer(toDelete) },
+            onDeleteCustomServer = { toDelete ->
+                if (vm?.deleteCustomServer(toDelete) == false) {
+                    Toast.makeText(context, "Servidor bloqueado por el autor", Toast.LENGTH_SHORT).show()
+                }
+            },
             onDismiss = { vm?.setShowServerSelector(false) }
         )
     }
@@ -929,23 +948,30 @@ private fun AeroTunnelAppContent(
         val exportMode = pendingExportAction
         ArgPasswordDialog(
             isImport = false,
-            onDismiss = { pendingExportAction = null },
+            isBusy = argCryptoBusy,
+            onDismiss = { if (!argCryptoBusy) pendingExportAction = null },
             onConfirm = { pwd ->
-                pendingExportAction = null
                 when (exportMode) {
                     "clipboard" -> {
                         val currentVm = vm ?: return@ArgPasswordDialog
+                        argCryptoBusy = true
                         scope.launch {
-                            val (file, jsonPayload) = withContext(Dispatchers.IO) {
-                                currentVm.exportCurrentProfileArg(exportPassword = pwd)
+                            try {
+                                val (file, jsonPayload) = withContext(Dispatchers.IO) {
+                                    currentVm.exportCurrentProfileArg(exportPassword = pwd)
+                                }
+                                pendingExportAction = null
+                                copyArgToClipboard(jsonPayload)
+                                currentVm.addLog("[Perfil .arg v6] Exportado en ${file.name} y copiado al portapapeles [OK]")
+                                Toast.makeText(context, "Perfil .arg v6 exportado y copiado", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                argCryptoBusy = false
                             }
-                            copyArgToClipboard(jsonPayload)
-                            currentVm.addLog("[Perfil .arg v6] Exportado en ${file.name} y copiado al portapapeles [OK]")
-                            Toast.makeText(context, "Perfil .arg v6 exportado y copiado", Toast.LENGTH_SHORT).show()
                         }
                     }
                     "file" -> {
-                        pendingExportPassword = pwd
+                        pendingExportAction = null
+                        vm?.setPendingArgExportPassword(pwd)
                         exportArgFileLauncher.launch("aerotunnel_profile.arg")
                     }
                 }
@@ -957,17 +983,23 @@ private fun AeroTunnelAppContent(
         val (rawArg, sourceLabel) = pendingImportRaw!!
         ArgPasswordDialog(
             isImport = true,
-            onDismiss = { pendingImportRaw = null },
+            isBusy = argCryptoBusy,
+            onDismiss = { if (!argCryptoBusy) pendingImportRaw = null },
             onConfirm = { pwd ->
+                argCryptoBusy = true
                 scope.launch {
-                    val imported = withContext(Dispatchers.IO) {
-                        AeroProfile.fromArgJson(rawArg, importPassword = pwd)
-                    }
-                    if (imported != null) {
-                        pendingImportRaw = null
-                        handleImportedProfile(imported, sourceLabel, rawArg)
-                    } else {
-                        Toast.makeText(context, "Contraseña incorrecta o perfil .arg dañado", Toast.LENGTH_SHORT).show()
+                    try {
+                        val imported = withContext(Dispatchers.IO) {
+                            AeroProfile.fromArgJson(rawArg, importPassword = pwd)
+                        }
+                        if (imported != null) {
+                            pendingImportRaw = null
+                            handleImportedProfile(imported, sourceLabel, rawArg)
+                        } else {
+                            Toast.makeText(context, "Contraseña incorrecta o perfil .arg dañado", Toast.LENGTH_SHORT).show()
+                        }
+                    } finally {
+                        argCryptoBusy = false
                     }
                 }
             }
@@ -978,6 +1010,7 @@ private fun AeroTunnelAppContent(
 @Composable
 private fun ArgPasswordDialog(
     isImport: Boolean,
+    isBusy: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -986,7 +1019,7 @@ private fun ArgPasswordDialog(
     var confirmPassword by remember { mutableStateOf("") }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
         title = {
             Text(if (isImport) "Contraseña de perfil .arg v6" else "Proteger perfil .arg (V6 PBKDF2)")
         },
@@ -1004,6 +1037,7 @@ private fun ArgPasswordDialog(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
+                    enabled = !isBusy,
                     label = { Text("Contraseña") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -1015,6 +1049,7 @@ private fun ArgPasswordDialog(
                     OutlinedTextField(
                         value = confirmPassword,
                         onValueChange = { confirmPassword = it },
+                        enabled = !isBusy,
                         label = { Text("Confirmar contraseña") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -1026,6 +1061,7 @@ private fun ArgPasswordDialog(
         },
         confirmButton = {
             TextButton(
+                enabled = !isBusy,
                 onClick = {
                     val cleanPwd = password.trim()
                     if (cleanPwd.isEmpty()) {
@@ -1045,11 +1081,18 @@ private fun ArgPasswordDialog(
                     onConfirm(cleanPwd)
                 }
             ) {
-                Text(if (isImport) "IMPORTAR" else "EXPORTAR")
+                Text(
+                    when {
+                        isBusy && isImport -> "DESCIFRANDO..."
+                        isBusy -> "CIFRANDO..."
+                        isImport -> "IMPORTAR"
+                        else -> "EXPORTAR"
+                    }
+                )
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !isBusy, onClick = onDismiss) {
                 Text("CANCELAR")
             }
         }

@@ -66,6 +66,21 @@ object AeroWifiProxyServer {
         }
     }
 
+    private val HEX_OR_DEC_SEGMENT = Regex("^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+    private val CANONICAL_DEC_OCTET = Regex("^(?:0|[1-9][0-9]{0,2})$")
+
+    private fun isForbiddenIpv4Bytes(b0: Int, b1: Int, b2: Int, b3: Int): Boolean =
+        b0 == 0 ||
+            b0 == 10 ||
+            b0 == 127 ||
+            (b0 == 100 && (b1 and 0xC0) == 64) ||
+            (b0 == 169 && b1 == 254) ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 192 && b1 == 0 && b2 == 0) ||
+            (b0 == 192 && b1 == 168) ||
+            (b0 == 198 && (b1 == 18 || b1 == 19)) ||
+            b0 >= 224
+
     private fun isForbiddenAddress(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress ||
             addr.isAnyLocalAddress ||
@@ -77,17 +92,66 @@ object AeroWifiProxyServer {
         }
         val bytes = addr.address
         return if (bytes.size == 4) {
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            // 0.0.0.0/8 o 100.64.0.0/10 (CGNAT)
-            b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64)
+            isForbiddenIpv4Bytes(
+                bytes[0].toInt() and 0xFF,
+                bytes[1].toInt() and 0xFF,
+                bytes[2].toInt() and 0xFF,
+                bytes[3].toInt() and 0xFF
+            )
         } else if (bytes.size == 16) {
             val b0 = bytes[0].toInt() and 0xFF
-            // ULA fc00::/7
-            (b0 and 0xFE) == 0xFC
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            // ULA fc00::/7 o multicast ff00::/8
+            if ((b0 and 0xFE) == 0xFC || b0 == 0xFF) return true
+            // IPv4-compatible ::/96
+            val isV4Compatible = (0 until 12).all { bytes[it].toInt() == 0 }
+            if (isV4Compatible) {
+                return isForbiddenIpv4Bytes(
+                    bytes[12].toInt() and 0xFF,
+                    bytes[13].toInt() and 0xFF,
+                    bytes[14].toInt() and 0xFF,
+                    bytes[15].toInt() and 0xFF
+                )
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            val isNat64 = b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                (4 until 12).all { bytes[it].toInt() == 0 }
+            if (isNat64) {
+                return isForbiddenIpv4Bytes(
+                    bytes[12].toInt() and 0xFF,
+                    bytes[13].toInt() and 0xFF,
+                    bytes[14].toInt() and 0xFF,
+                    bytes[15].toInt() and 0xFF
+                )
+            }
+            // 6to4 2002::/16
+            val is6to4 = b0 == 0x20 && b1 == 0x02
+            if (is6to4) {
+                return isForbiddenIpv4Bytes(
+                    b2,
+                    b3,
+                    bytes[4].toInt() and 0xFF,
+                    bytes[5].toInt() and 0xFF
+                )
+            }
+            false
         } else {
             false
         }
+    }
+
+    private fun isObfuscatedNumericIpv4(clean: String): Boolean {
+        if (clean.isEmpty() || clean.contains(':')) return false
+        val parts = clean.split('.')
+        if (parts.isEmpty() || parts.size > 4) return false
+        if (!parts.all { HEX_OR_DEC_SEGMENT.matches(it) }) return false
+        if (parts.size != 4) return true
+        val isCanonicalDecimal = parts.all { part ->
+            CANONICAL_DEC_OCTET.matches(part) && (part.toIntOrNull() in 0..255)
+        }
+        return !isCanonicalDecimal
     }
 
     private fun isForbiddenHostLiteral(clean: String): Boolean =
@@ -95,29 +159,63 @@ object AeroWifiProxyServer {
             clean == "localhost" ||
             clean.endsWith(".localhost") ||
             clean.endsWith(".local") ||
+            clean.endsWith(".internal") ||
+            clean.endsWith(".home.arpa") ||
+            clean.endsWith(".lan") ||
+            clean == "metadata.google.internal" ||
+            clean == "metadata.goog" ||
             clean == "0.0.0.0" ||
             clean == "::" ||
-            clean == "::1"
+            clean == "::1" ||
+            isObfuscatedNumericIpv4(clean)
 
-    internal fun isForbiddenProxyTarget(host: String): Boolean {
-        val clean = host.trim().trim('[', ']').lowercase(Locale.US)
+    internal fun isForbiddenProxyTarget(
+        host: String,
+        allowUnresolvedDomain: Boolean = false
+    ): Boolean {
+        val clean = host.trim().trim('[', ']').trimEnd('.').lowercase(Locale.US)
         if (isForbiddenHostLiteral(clean)) {
             return true
         }
         val looksLikeIpLiteral = clean.contains(':') || clean.all { it.isDigit() || it == '.' }
         val resolved = runCatching { InetAddress.getAllByName(clean) }.getOrNull()
-        if (resolved == null) {
-            return looksLikeIpLiteral
+        if (resolved == null || resolved.isEmpty()) {
+            return if (allowUnresolvedDomain && !looksLikeIpLiteral) false else true
         }
         return resolved.any { isForbiddenAddress(it) }
     }
 
     internal fun resolveSafeTargetAddress(host: String): InetAddress? {
-        val clean = host.trim().trim('[', ']').lowercase(Locale.US)
+        val clean = host.trim().trim('[', ']').trimEnd('.').lowercase(Locale.US)
         if (isForbiddenHostLiteral(clean)) return null
         val resolved = runCatching { InetAddress.getAllByName(clean) }.getOrNull() ?: return null
         if (resolved.isEmpty() || resolved.any { isForbiddenAddress(it) }) return null
         return resolved.first()
+    }
+
+    internal fun hasConflictingFramingHeaders(headerLines: List<String>): Boolean {
+        var hasTransferEncoding = false
+        val contentLengthValues = mutableListOf<Long>()
+        for (line in headerLines) {
+            when {
+                line.startsWith("Transfer-Encoding:", ignoreCase = true) -> {
+                    hasTransferEncoding = true
+                }
+                line.startsWith("Content-Length:", ignoreCase = true) -> {
+                    val rawVal = line.substringAfter(":", "").trim()
+                    if (rawVal.isEmpty()) return true
+                    val parts = rawVal.split(",")
+                    for (part in parts) {
+                        val parsed = part.trim().toLongOrNull()
+                        if (parsed == null || parsed < 0L) return true
+                        contentLengthValues.add(parsed)
+                    }
+                }
+            }
+        }
+        if (hasTransferEncoding && contentLengthValues.isNotEmpty()) return true
+        if (contentLengthValues.distinct().size > 1) return true
+        return false
     }
 
     internal fun extractRequestBodyLimit(headerLines: List<String>): Long {
@@ -164,7 +262,7 @@ object AeroWifiProxyServer {
                 val lines = buildList {
                     add("✓ Proxy Wi-Fi ya activo en :${_activePort.value} [OK]")
                     if (requireAuthFlag) {
-                        add("→ Usuario: ${_sessionUser.value} • Clave: ${_sessionPass.value}")
+                        add("→ Auth Basic activa (usuario: ${_sessionUser.value} • clave visible en Zona Wi-Fi)")
                     }
                     _bindAddresses.value.forEach { add("→ Escuchando en $it:${_activePort.value}") }
                 }
@@ -234,19 +332,19 @@ object AeroWifiProxyServer {
                 }
             }
 
-            val lines = buildList {
+            val logLines = buildList {
                 add("✓ Proxy HTTP/CONNECT iniciado en puerto :$boundPort [OK]")
                 if (requireAuth) {
-                    add("→ Usuario: $cleanUser • Clave: $effectivePass")
+                    add("→ Auth Basic activa (usuario: $cleanUser • clave visible en Zona Wi-Fi)")
                 }
                 ips.forEach { ip ->
                     add("→ Configura Proxy Wi-Fi: $ip:$boundPort")
                 }
             }
-            lines.forEach(onLog)
+            logLines.forEach(onLog)
             NetworkScanResult(
                 success = true,
-                lines = lines,
+                lines = logLines,
                 targetValue = boundPort.toString()
             )
         } catch (e: Exception) {
@@ -324,12 +422,28 @@ object AeroWifiProxyServer {
             .firstOrNull { it.startsWith("Host:", ignoreCase = true) }
             ?.substringAfter(":")?.trim()
 
+        if (method != "CONNECT" && hasConflictingFramingHeaders(lines.drop(1))) {
+            runCatching {
+                clientOut.write(
+                    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+                        .toByteArray(Charsets.ISO_8859_1)
+                )
+                clientOut.flush()
+            }
+            return
+        }
+
+        val vpnHttpPort = if (AeroVpnService.vpnState.value.isConnected) {
+            AeroVpnService.activeLocalHttpProxyPort
+        } else {
+            -1
+        }
         val targetHostForCheck = if (method == "CONNECT") {
             AeroHttpProxyUtils.parseHostPort(target, 443).first
         } else {
             AeroHttpProxyUtils.parseHttpTarget(target, hostHeader).first
         }
-        if (isForbiddenProxyTarget(targetHostForCheck)) {
+        if (isForbiddenProxyTarget(targetHostForCheck, allowUnresolvedDomain = vpnHttpPort > 0)) {
             runCatching {
                 clientOut.write(
                     "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
@@ -341,11 +455,6 @@ object AeroWifiProxyServer {
 
         var upstream: Socket? = null
         try {
-            val vpnHttpPort = if (AeroVpnService.vpnState.value.isConnected) {
-                AeroVpnService.activeLocalHttpProxyPort
-            } else {
-                -1
-            }
             if (vpnHttpPort > 0) {
                 val sock = Socket().also {
                     upstream = it

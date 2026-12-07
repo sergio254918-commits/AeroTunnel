@@ -1,6 +1,7 @@
 package com.aerotunnel.app.data
 
 import android.content.Context
+import android.util.Log
 import com.aerotunnel.app.vpn.SshHostKeyStore
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -411,6 +412,23 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
         prefs.edit().putBoolean("is_imported_locked", locked).apply()
     }
 
+    private fun internalArgFile(): File {
+        val dir = File(context.filesDir, "profiles").apply { mkdirs() }
+        return File(dir, "aerotunnel_profile.arg")
+    }
+
+    private fun legacyExternalArgFile(): File? =
+        context.getExternalFilesDir(null)?.let { File(it, "aerotunnel_profile.arg") }
+
+    private fun cleanupLegacyExternalArgFile() {
+        runCatching {
+            val legacy = legacyExternalArgFile()
+            if (legacy != null && legacy.exists()) {
+                legacy.delete()
+            }
+        }
+    }
+
     fun resetProfileToDefaults() {
         prefs.edit()
             .remove("is_locked")
@@ -428,9 +446,20 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
             .remove("remote_proxy_pass")
             .remove("sni_host")
             .apply()
+        runCatching {
+            val internal = internalArgFile()
+            if (internal.exists()) internal.delete()
+        }
+        cleanupLegacyExternalArgFile()
     }
 
-    fun saveProfile(profile: AeroProfile) {
+    fun saveProfile(profile: AeroProfile): Boolean {
+        val encryptedProxyPass = try {
+            AeroSecretStore.encrypt(profile.remoteProxyPass)
+        } catch (err: SecretStorageException) {
+            runCatching { Log.e("AeroPrefs", "Error cifrando remoteProxyPass: ${err.message}") }
+            return false
+        }
         val pkgJson = storageJson.encodeToString(stringListSerializer, profile.splitTunnelPackages)
         prefs.edit()
             .putInt("server_index", profile.serverIndex)
@@ -451,7 +480,7 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
             .putString("remote_proxy_host", profile.remoteProxyHost)
             .putInt("remote_proxy_port", profile.remoteProxyPort)
             .putString("remote_proxy_user", profile.remoteProxyUser)
-            .putString("remote_proxy_pass", AeroSecretStore.encrypt(profile.remoteProxyPass))
+            .putString("remote_proxy_pass", encryptedProxyPass)
             .putBoolean("enable_payload", profile.enablePayload)
             .putBoolean("enable_ssl_sni", profile.enableSslSni)
             .putBoolean("enable_remote_proxy", profile.enableRemoteProxy)
@@ -474,6 +503,7 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
             .putBoolean("lock_sni", profile.lockSni)
             .putString("expiry_date", profile.expiryDate)
             .apply()
+        return true
     }
 
     fun loadProfile(): AeroProfile {
@@ -534,14 +564,35 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
         )
     }
 
-    fun saveCustomServers(list: List<AeroServer>) {
-        val encrypted = list.map { it.withEncryptedSecrets() }
-        val encoded = storageJson.encodeToString(serverListSerializer, encrypted)
+    fun saveCustomServers(list: List<AeroServer>): Boolean {
+        val encoded = try {
+            encodeCustomServersJson(list)
+        } catch (err: SecretStorageException) {
+            runCatching { Log.e("AeroPrefs", "Error cifrando nodos personalizados: ${err.message}") }
+            return false
+        }
         prefs.edit().putString("custom_servers_json", encoded).apply()
+        return true
     }
 
     fun loadCustomServers(): List<AeroServer> {
         val raw = prefs.getString("custom_servers_json", null) ?: return emptyList()
+        return decodeCustomServersJson(raw)
+    }
+
+    fun saveCachedRemoteServers(list: List<AeroServer>): Boolean {
+        val encoded = try {
+            encodeCustomServersJson(list)
+        } catch (err: SecretStorageException) {
+            runCatching { Log.e("AeroPrefs", "Error cifrando caché de nodos remotos: ${err.message}") }
+            return false
+        }
+        prefs.edit().putString("cached_remote_servers_json", encoded).apply()
+        return true
+    }
+
+    fun loadCachedRemoteServers(): List<AeroServer> {
+        val raw = prefs.getString("cached_remote_servers_json", null) ?: return emptyList()
         return decodeCustomServersJson(raw)
     }
 
@@ -558,18 +609,22 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
     internal fun encodeCustomServersJson(list: List<AeroServer>): String =
         storageJson.encodeToString(serverListSerializer, list.map { it.withEncryptedSecrets() })
 
-    fun exportArgFile(profile: AeroProfile, exportPassword: String = ""): File {
-        val dir = context.getExternalFilesDir(null) ?: context.filesDir
-        val file = File(dir, "aerotunnel_profile.arg")
-        file.writeText(profile.toArgJson(exportPassword = exportPassword))
+    fun writeExportedArgRaw(rawPayload: String): File {
+        val file = internalArgFile()
+        file.writeText(rawPayload)
+        cleanupLegacyExternalArgFile()
         return file
     }
 
+    fun exportArgFile(profile: AeroProfile, exportPassword: String = ""): File =
+        writeExportedArgRaw(profile.toArgJson(exportPassword = exportPassword))
+
     fun readExportedArgRaw(): String? {
-        val dir = context.getExternalFilesDir(null) ?: context.filesDir
-        val file = File(dir, "aerotunnel_profile.arg")
-        if (!file.exists()) return null
-        return file.readText()
+        val internal = internalArgFile()
+        if (internal.exists()) return internal.readText()
+        val legacy = legacyExternalArgFile()
+        if (legacy != null && legacy.exists()) return legacy.readText()
+        return null
     }
 
     fun readExportedArgFile(importPassword: String = ""): AeroProfile? {

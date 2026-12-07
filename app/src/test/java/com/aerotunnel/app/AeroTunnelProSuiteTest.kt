@@ -541,9 +541,9 @@ class AeroTunnelProSuiteTest {
         val sanRoot = PureJsonParser(sanitized).parseRootObject()!!
         val sanInbounds = sanRoot["inbounds"] as List<Map<String, Any?>>
         assertFalse(sanInbounds.any { it["protocol"] == "dokodemo-door" })
+        assertFalse(sanInbounds.any { it["tag"] == "my-socks" })
         assertEquals(1, sanInbounds.count { it["protocol"] == "tun" })
-        val socksInb = sanInbounds.first { it["tag"] == "my-socks" }
-        assertEquals("127.0.0.1", socksInb["listen"])
+        assertEquals(setOf("tun-in", "socks-in", "http-in"), sanInbounds.mapNotNull { it["tag"] as? String }.toSet())
 
         val wgIpv6 = AeroServer(
             id = "wg6",

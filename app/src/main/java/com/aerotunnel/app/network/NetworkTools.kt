@@ -21,6 +21,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
@@ -288,7 +289,10 @@ object NetworkTools {
         )
     }
 
+    private val loopbackAuthenticatorInstalled = AtomicBoolean(false)
+
     private fun ensureLoopbackProxyAuthenticator() {
+        if (!loopbackAuthenticatorInstalled.compareAndSet(false, true)) return
         runCatching {
             System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "")
             Authenticator.setDefault(object : Authenticator() {
@@ -308,6 +312,8 @@ object NetworkTools {
                     return PasswordAuthentication(user, pass.toCharArray())
                 }
             })
+        }.onFailure {
+            loopbackAuthenticatorInstalled.set(false)
         }
     }
 
@@ -470,12 +476,56 @@ object NetworkTools {
                 val useProxy = proxyHost.trim().isNotEmpty()
                 val connectHost = if (useProxy) proxyHost.trim() else cleanHost
                 val connectPort = if (useProxy) proxyPort.coerceIn(1, 65535) else effectivePort
+                val wantTls = useTls || (!useProxy && effectivePort == 443)
 
                 val sock = Socket()
+                var tunnelOnlyResponse: Pair<String, Map<String, String>>? = null
                 val activeSock: Socket = try {
                     sock.connect(InetSocketAddress(connectHost, connectPort), 4500)
                     sock.soTimeout = 4500
-                    if (useTls || (!useProxy && effectivePort == 443)) {
+                    if (useProxy && (wantTls || effectiveMethod == "CONNECT")) {
+                        val connectReq = "CONNECT $cleanHost:$effectivePort HTTP/1.1\r\n" +
+                            "Host: $cleanHost:$effectivePort\r\n" +
+                            "User-Agent: Mozilla/5.0 (Linux; Android 14; AeroTunnelPro/3.0)\r\n\r\n"
+                        val proxyOut = sock.getOutputStream()
+                        proxyOut.write(connectReq.toByteArray(Charsets.ISO_8859_1))
+                        proxyOut.flush()
+
+                        val proxyReply = AeroHttpProxyUtils.readHttpHeaderBytes(sock.getInputStream())
+                            ?: error("Sin respuesta HTTP del proxy $connectHost:$connectPort")
+                        val replyText = String(proxyReply.bytes, 0, proxyReply.headerEndIndex, Charsets.ISO_8859_1)
+                        val replyLines = replyText.split("\r\n")
+                        val proxyStatus = replyLines.firstOrNull().orEmpty()
+                        val proxyHeaders = linkedMapOf<String, String>()
+                        replyLines.drop(1).forEach { line ->
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                proxyHeaders[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                            }
+                        }
+                        val is200 = Regex("^HTTP/\\S+\\s+200\\b", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(proxyStatus.trim())
+                        if (!is200) {
+                            error("Proxy rechazó túnel CONNECT ($proxyStatus)")
+                        }
+                        if (effectiveMethod == "CONNECT") {
+                            tunnelOnlyResponse = proxyStatus to proxyHeaders
+                            sock
+                        } else if (wantTls) {
+                            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                            (sslFactory.createSocket(sock, cleanHost, effectivePort, true) as SSLSocket).apply {
+                                val params = sslParameters
+                                if (isValidSniHostname(cleanHost)) {
+                                    params.serverNames = listOf(SNIHostName(cleanHost))
+                                }
+                                params.endpointIdentificationAlgorithm = "HTTPS"
+                                sslParameters = params
+                                startHandshake()
+                            }
+                        } else {
+                            sock
+                        }
+                    } else if (!useProxy && wantTls) {
                         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                         (sslFactory.createSocket(sock, cleanHost, connectPort, true) as SSLSocket).apply {
                             val params = sslParameters
@@ -495,29 +545,35 @@ object NetworkTools {
                 }
 
                 activeSock.use { s ->
-                    val reqTarget = if (useProxy && effectiveMethod != "CONNECT") {
-                        "http://$cleanHost:$effectivePort/"
-                    } else if (effectiveMethod == "CONNECT") {
-                        "$cleanHost:$effectivePort"
+                    val precomputed = tunnelOnlyResponse
+                    if (precomputed != null) {
+                        statusLine = precomputed.first
+                        headers.putAll(precomputed.second)
                     } else {
-                        "/"
-                    }
-                    val req = "$effectiveMethod $reqTarget HTTP/1.1\r\n" +
-                        "Host: $cleanHost\r\n" +
-                        "User-Agent: Mozilla/5.0 (Linux; Android 14; AeroTunnelPro/3.0)\r\n" +
-                        "Connection: close\r\n\r\n"
-                    val out = s.getOutputStream()
-                    out.write(req.toByteArray(Charsets.ISO_8859_1))
-                    out.flush()
+                        val reqTarget = if (useProxy && !wantTls && effectiveMethod != "CONNECT") {
+                            "http://$cleanHost:$effectivePort/"
+                        } else if (effectiveMethod == "CONNECT") {
+                            "$cleanHost:$effectivePort"
+                        } else {
+                            "/"
+                        }
+                        val req = "$effectiveMethod $reqTarget HTTP/1.1\r\n" +
+                            "Host: $cleanHost\r\n" +
+                            "User-Agent: Mozilla/5.0 (Linux; Android 14; AeroTunnelPro/3.0)\r\n" +
+                            "Connection: close\r\n\r\n"
+                        val out = s.getOutputStream()
+                        out.write(req.toByteArray(Charsets.ISO_8859_1))
+                        out.flush()
 
-                    val reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                    statusLine = reader.readLine().orEmpty()
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        if (line.isBlank()) break
-                        val idx = line.indexOf(':')
-                        if (idx > 0) {
-                            headers[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                        val reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                        statusLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isBlank()) break
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                headers[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                            }
                         }
                     }
                 }
@@ -621,7 +677,7 @@ object NetworkTools {
                     while (true) {
                         val targetHost = currentUrl.host.orEmpty()
                         if (!currentUrl.protocol.equals("https", ignoreCase = true) ||
-                            AeroWifiProxyServer.isForbiddenProxyTarget(targetHost)
+                            AeroWifiProxyServer.isForbiddenProxyTarget(targetHost, allowUnresolvedDomain = vpnHttpPort > 0)
                         ) {
                             error("Destino de suscripción bloqueado por seguridad ($targetHost)")
                         }

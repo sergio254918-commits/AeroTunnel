@@ -342,7 +342,7 @@ object XrayConfigBuilder {
                     "security": "tls",
                     "tlsSettings": {
                       "serverName": "${esc(effectiveSni)}",
-                      "allowInsecure": ${server.allowInsecure},
+                      "allowInsecure": false,
                       "alpn": [$hyAlpn]
                     },
                     "hysteriaSettings": {
@@ -486,7 +486,17 @@ object XrayConfigBuilder {
                 """
                 {
                   "type": "field",
-                  "ip": ["127.0.0.0/8", "::1/128"],
+                  "ip": ["127.0.0.0/8", "::1/128", "0.0.0.0/8", "::/128"],
+                  "outboundTag": "blackhole"
+                }
+                """.trimIndent()
+            )
+            add(
+                """
+                {
+                  "type": "field",
+                  "inboundTag": ["http-in"],
+                  "domain": [${FORBIDDEN_LOCAL_DOMAINS.joinToString(", ") { "\"${esc(it)}\"" }}],
                   "outboundTag": "blackhole"
                 }
                 """.trimIndent()
@@ -497,13 +507,7 @@ object XrayConfigBuilder {
                   "type": "field",
                   "inboundTag": ["http-in"],
                   "ip": [
-                    "10.0.0.0/8",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "169.254.0.0/16",
-                    "100.64.0.0/10",
-                    "fc00::/7",
-                    "fe80::/10"
+                    ${HTTP_IN_FORBIDDEN_CIDRS.joinToString(",\n                    ") { "\"${esc(it)}\"" }}
                   ],
                   "outboundTag": "blackhole"
                 }
@@ -532,15 +536,6 @@ object XrayConfigBuilder {
                     """.trimIndent()
                 )
             }
-            add(
-                """
-                {
-                  "type": "field",
-                  "inboundTag": [$inboundTags],
-                  "outboundTag": "proxy"
-                }
-                """.trimIndent()
-            )
         }
 
         return """
@@ -567,7 +562,7 @@ object XrayConfigBuilder {
                 ${outboundsList.joinToString(",\n                ")}
               ],
               "routing": {
-                "domainStrategy": "AsIs",
+                "domainStrategy": "IPIfNonMatch",
                 "rules": [
                   ${rulesList.joinToString(",\n                  ")}
                 ]
@@ -706,7 +701,7 @@ object XrayConfigBuilder {
                 ,"security": "tls",
                 "tlsSettings": {
                   "serverName": "${esc(effectiveSni)}",
-                  "allowInsecure": ${server.allowInsecure},
+                  "allowInsecure": false,
                   "fingerprint": "${esc(server.realityFingerprint.ifBlank { "chrome" })}"$alpnLine
                 }
             """.trimIndent()
@@ -809,7 +804,8 @@ object XrayConfigBuilder {
 
     private val DANGEROUS_FILE_PATH_KEYS = setOf(
         "certificateFile",
-        "keyFile"
+        "keyFile",
+        "disableSystemRoot"
     )
 
     private val PRIVATE_LAN_CIDRS = listOf(
@@ -821,14 +817,34 @@ object XrayConfigBuilder {
         "fe80::/10"
     )
 
+    private val FORBIDDEN_LOCAL_DOMAINS = listOf(
+        "localhost",
+        "domain:localhost",
+        "domain:local",
+        "domain:internal",
+        "domain:home.arpa",
+        "domain:lan",
+        "full:metadata.google.internal",
+        "full:metadata.goog"
+    )
+
     private val HTTP_IN_FORBIDDEN_CIDRS = listOf(
+        "0.0.0.0/8",
         "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
         "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
         "fc00::/7",
-        "fe80::/10"
+        "fe80::/10",
+        "ff00::/8"
     )
 
     private fun buildDnsServerList(
@@ -874,7 +890,11 @@ object XrayConfigBuilder {
             node.forEach { (k, v) ->
                 val keyStr = k?.toString() ?: return@forEach
                 if (keyStr in DANGEROUS_FILE_PATH_KEYS) return@forEach
-                out[keyStr] = sanitizeCustomJsonNode(v)
+                if (keyStr.equals("allowInsecure", ignoreCase = true)) {
+                    out[keyStr] = false
+                } else {
+                    out[keyStr] = sanitizeCustomJsonNode(v)
+                }
             }
             out
         }
@@ -934,34 +954,10 @@ object XrayConfigBuilder {
             )
         }
 
-        val rawInbounds = (root["inbounds"] as? List<Any?>) ?: emptyList()
-        val existingInbounds = rawInbounds.mapNotNull { item ->
-            val map = item as? Map<*, *> ?: return@mapNotNull null
-            val inbProto = (map["protocol"] as? String)?.trim()?.lowercase(Locale.US).orEmpty()
-            val inbTag = (map["tag"] as? String)?.trim().orEmpty()
-            val inbPort = when (val p = map["port"]) {
-                is Number -> p.toInt()
-                is String -> p.toIntOrNull()
-                else -> null
-            }
-            if (inbProto in setOf("dokodemo-door", "api", "wireguard")) return@mapNotNull null
-            if (enableTunInbound && inbProto == "tun") return@mapNotNull null
-            // Evitar colisiones de tag o puerto con nuestros inbounds canónicos socks-in/http-in
-            if (inbTag == "socks-in" || inbTag == "http-in") return@mapNotNull null
-            if (inbPort != null && (inbPort == socksPort || inbPort == httpPort)) return@mapNotNull null
-
-            val sanitized = sanitizeCustomJsonNode(map) as LinkedHashMap<String, Any?>
-            if (inbProto != "tun") {
-                val listen = (sanitized["listen"] as? String)?.trim().orEmpty()
-                if (listen != "127.0.0.1" && listen != "::1") {
-                    sanitized["listen"] = "127.0.0.1"
-                }
-            }
-            sanitized
-        }.toMutableList<Any?>()
+        // Descartar todos los inbounds foráneos; solo se permiten inbounds canónicos de AeroTunnel
+        val existingInbounds = mutableListOf<Any?>()
         if (enableTunInbound) {
             existingInbounds.add(
-                0,
                 mapOf(
                     "tag" to "tun-in",
                     "protocol" to "tun",
@@ -1031,9 +1027,26 @@ object XrayConfigBuilder {
         root["outbounds"] = existingOutbounds
 
         val routing = LinkedHashMap<String, Any?>(
-            (root["routing"] as? Map<String, Any?>) ?: mapOf("domainStrategy" to "AsIs")
+            (root["routing"] as? Map<String, Any?>) ?: emptyMap()
         )
-        val existingRules = (routing["rules"] as? List<Any?>) ?: emptyList()
+        routing["domainStrategy"] = "IPIfNonMatch"
+        val rawRules = (routing["rules"] as? List<Any?>) ?: emptyList()
+        val filterKeys = setOf("domain", "ip", "port", "sourcePort", "protocol", "network", "attrs", "source")
+        val existingRules = rawRules.filter { rule ->
+            val ruleMap = rule as? Map<*, *> ?: return@filter false
+            val inbTags = (ruleMap["inboundTag"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
+            if ("http-in" in inbTags) return@filter false
+            filterKeys.any { key ->
+                val v = ruleMap[key]
+                when (v) {
+                    is Collection<*> -> v.isNotEmpty()
+                    is Map<*, *> -> v.isNotEmpty()
+                    is String -> v.isNotBlank()
+                    null -> false
+                    else -> true
+                }
+            }
+        }
         val hardenedRules = mutableListOf<Any?>()
         if (firewallBlockedDomains.isNotEmpty()) {
             hardenedRules.add(mapOf("type" to "field", "domain" to firewallBlockedDomains, "outboundTag" to "blackhole"))
@@ -1054,7 +1067,15 @@ object XrayConfigBuilder {
         hardenedRules.add(
             mapOf(
                 "type" to "field",
-                "ip" to listOf("127.0.0.0/8", "::1/128"),
+                "ip" to listOf("127.0.0.0/8", "::1/128", "0.0.0.0/8", "::/128"),
+                "outboundTag" to "blackhole"
+            )
+        )
+        hardenedRules.add(
+            mapOf(
+                "type" to "field",
+                "inboundTag" to listOf("http-in"),
+                "domain" to FORBIDDEN_LOCAL_DOMAINS,
                 "outboundTag" to "blackhole"
             )
         )

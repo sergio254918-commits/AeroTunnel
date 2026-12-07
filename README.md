@@ -16,7 +16,7 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
 - **Motores de Túnel Embebidos:**
   - **`libv2ray.aar` (`Xray-core` / `libgojni.so`):** Compilado para `arm64-v8a`, `armeabi-v7a`, `x86` y `x86_64`.
   - **`com.github.mwiede:jsch:2.28.8`:** Cliente SSH2 nativo en JVM con servidor local **SOCKS5 RFC 1928/1929** autenticado (`127.0.0.1`).
-- **Persistencia y Nube:** `SharedPreferences` (`AeroPrefs` sobre `kotlinx.serialization.json` + `AeroSecretStore` AES-GCM en AndroidKeyStore) y Cloud Firestore opcional (`firebase-bom:33.9.0`, sin `firebase-analytics` ni `AD_ID`, tolerante a dispositivos sin GMS como Waydroid).
+- **Persistencia y Nube:** `SharedPreferences` (`AeroPrefs` sobre `kotlinx.serialization.json` + `AeroSecretStore` fail-closed en AndroidKeyStore) con caché offline de nodos y Cloud Firestore opcional (`firebase-bom:33.9.0`, sin `firebase-analytics` ni `AD_ID`, tolerante a dispositivos sin Firebase/GMS como Waydroid).
 
 ---
 
@@ -81,40 +81,38 @@ Cliente VPN nativo para **Android** desarrollado en **Kotlin + Jetpack Compose**
 
 ## 5. Compilación y Depuración (Waydroid / ADB)
 
-### Compilar pruebas, Debug y Release APK (Linux / macOS / Windows)
+### Compilar pruebas, Debug, Release APK y App Bundle (Linux / macOS / Windows)
 El plugin `google-services` se aplica de forma condicional solo si existe `app/google-services.json`, por lo que el proyecto compila en cualquier sistema tras clonar (solo requiere Android SDK configurado en `ANDROID_HOME` o `local.properties`).
 
 **Linux / macOS:**
 ```bash
-./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease bundleRelease --no-daemon
 ```
 **Windows (PowerShell / CMD):**
 ```powershell
-.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
+.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease bundleRelease --no-daemon
 ```
 - **Opcional (APK más liviana sin `geoip.dat`/`geosite.dat`):** agrega `-PstripXrayGeoAssets=true` si no usas reglas `geoip:`/`geosite:` en `XRAY_JSON` personalizado.
-- **APK Release firmada:** `app/build/outputs/apk/release/app-release.apk` (copiada en raíz como `AeroTunnel-Pro-v1.0.apk`)
+- **APK Release (`v1.1.0`):** `app/build/outputs/apk/release/` (splits por ABI + universal)
+- **App Bundle (Play Store):** `app/build/outputs/bundle/release/app-release.aab`
 - **APK Debug:** `app/build/outputs/apk/debug/app-debug.apk`
 
-### Depuración en vivo con Waydroid (puerto `5555`)
+### Depuración en vivo con Waydroid / ADB
+Instalar manualmente sobre Waydroid o dispositivo físico:
 ```bash
-./debug_waydroid.sh
-```
-Instalar manualmente sobre Waydroid:
-```bash
-adb -s 192.168.240.112:5555 install -r AeroTunnel-Pro-v1.0.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ---
 
 ## 6. Seguridad, Privacidad y Control de Versiones
 
-- **Respaldo y credenciales:** `android:allowBackup="false"` en `AndroidManifest.xml` y exclusión explícita de `aerotunnel_prefs.xml` en `backup_rules.xml` y `data_extraction_rules.xml`.
-- **TLS seguro por defecto:** `allowInsecure = false` forzado en todos los parsers URI, Firestore, servidores embebidos `.arg` y alta de nodos; `SshTunnelManager` activa `endpointIdentificationAlgorithm = "HTTPS"` sobre TLS.
-- **Firma Release:** Compatible con `keystore.properties` (ver `keystore.properties.example`) o variables de entorno `AERO_KEYSTORE_PATH`, `AERO_KEYSTORE_PASSWORD`, `AERO_KEYSTORE_ALIAS` y `AERO_KEY_PASSWORD`.
-- **Servicios locales restringidos:** `AeroPcapOverIpServer` enlaza exclusivamente en `127.0.0.1`; `AeroWifiProxyServer` rechaza clientes fuera de redes privadas/loopback (`RFC 1918`) y se detiene al cerrar la VPN (persistiendo durante reconexiones automáticas).
-- **Perfiles `.arg`:** El empaquetado `.arg` **V6** cifra los perfiles bloqueados con `PBKDF2-HMAC-SHA256` (210,000 iteraciones, salt aleatorio de 16 bytes) + AES-256-GCM usando la contraseña del autor; los formatos legacy `.arg` V4/V5 se mantienen solo para importación de lectura.
-- **Aviso de Privacidad (Inspector PCAP/HAR):** Cuando el usuario activa el modo Inspector, Firewall o grabación `.pcap`, la app procesa cabeceras de paquetes (IP, puertos, DNS, SNI TLS y cabeceras HTTP) **100% de forma local en el dispositivo**. No se envían capturas ni credenciales de nodos a servidores externos ni a Firestore.
+- **Respaldo y credenciales:** `android:allowBackup="false"` en `AndroidManifest.xml`, exclusión explícita de `aerotunnel_prefs.xml` en `backup_rules.xml` / `data_extraction_rules.xml` y `AeroSecretStore` fail-closed en `AndroidKeyStore` (nunca degrada a texto plano). Los archivos locales `.arg` y `.pcap` se almacenan en directorios privados internos (`filesDir/profiles/` y `filesDir/captures/`) y se exportan únicamente bajo demanda vía SAF.
+- **TLS seguro por defecto:** `allowInsecure = false` forzado en parsers URI, Firestore, `.arg` embebidos, alta de nodos y configuración `XRAY_JSON` (también en `XrayConfigBuilder` y `AeroServer.normalized`); `SshTunnelManager` activa `endpointIdentificationAlgorithm = "HTTPS"` sobre TLS y TOFU por tipo de clave RFC 4253.
+- **Firma Release:** Compatible con `keystore.properties` en raíz (ver `keystore.properties.example`, rutas relativas a raíz soportadas) o variables de entorno `AERO_KEYSTORE_PATH`, `AERO_KEYSTORE_PASSWORD`, `AERO_KEY_ALIAS` y `AERO_KEY_PASSWORD`.
+- **Servicios locales restringidos:** `AeroPcapOverIpServer` enlaza exclusivamente en `127.0.0.1`; `AeroWifiProxyServer` rechaza IPs privadas/ofuscadas/embebidas (`fail-closed` por defecto), cabeceras de HTTP request smuggling (`CL+TE` / múltiples `Content-Length`), exige Basic Auth (sin escribir la clave en logs), enlaza con `AeroVpnService` y persiste durante reconexiones automáticas; `mergeCustomXrayJson` descarta inbounds foráneos, fija `domainStrategy = "IPIfNonMatch"` y bloquea dominios/CIDRs locales en `http-in`.
+- **Perfiles `.arg`:** El empaquetado `.arg` **V6** cifra los perfiles bloqueados con `PBKDF2-HMAC-SHA256` (210,000 iteraciones, salt aleatorio de 16 bytes) + AES-256-GCM usando la contraseña del autor (resistente a rotación vía `ViewModel`); los formatos legacy `.arg` V4/V5 se mantienen solo para importación de lectura.
+- **Aviso de Privacidad (Inspector PCAP/HAR):** Cuando el usuario activa el modo Inspector, Firewall o grabación `.pcap`, la app procesa cabeceras de paquetes (IP, puertos, DNS, SNI TLS y cabeceras HTTP) **100% de forma local en el dispositivo**. No se envían capturas ni credenciales de nodos a servidores externos ni a Firestore. La exportación `.har` redacta por defecto cabeceras sensibles y parámetros secretos en query strings.
 - **Verificación de binario nativo (`app/libs/libv2ray.aar`):**
   - SHA-256: `cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155`
 - **Git hygiene:** `.gitignore` excluye `app/google-services.json`, `local.properties`, `*.jks`, `*.keystore`, `*.apk`, `build/`, `.gradle/` y `.idea/`.

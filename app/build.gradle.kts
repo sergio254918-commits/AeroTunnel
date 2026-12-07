@@ -25,7 +25,7 @@ val releaseKeyPassword = keystoreProperties.getProperty("keyPassword")?.takeIf {
     ?: System.getenv("AERO_KEY_PASSWORD")
     ?: releaseStorePassword
 val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
-    file(releaseStorePath).exists() &&
+    rootProject.file(releaseStorePath).exists() &&
     !releaseStorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
@@ -40,8 +40,8 @@ android {
         applicationId = "com.aerotunnel.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -49,7 +49,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStorePath!!)
+                storeFile = rootProject.file(releaseStorePath!!)
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

@@ -49,6 +49,7 @@ class AeroTunnelPhase4Test {
                     "security": "tls",
                     "tlsSettings": {
                       "serverName": "vless.example.com",
+                      "allowInsecure": true,
                       "certificates": [
                         { "certificateFile": "/data/data/com.aerotunnel.app/shared_prefs/aerotunnel_prefs.xml", "keyFile": "/etc/hosts" }
                       ]
@@ -86,16 +87,19 @@ class AeroTunnelPhase4Test {
         val inbounds = root["inbounds"] as List<Map<String, Any?>>
         assertEquals(1, inbounds.count { (it["port"] as? Number)?.toInt() == 10808 })
         assertEquals(1, inbounds.count { (it["port"] as? Number)?.toInt() == 10809 })
-        assertFalse(inbounds.any { it["tag"] == "evil-10808" || it["tag"] == "evil-10809" || it["protocol"] == "api" })
-        val customSocks = inbounds.first { it["tag"] == "custom-socks" }
-        assertEquals("127.0.0.1", customSocks["listen"])
+        assertFalse(inbounds.any { it["tag"] == "evil-10808" || it["tag"] == "evil-10809" || it["tag"] == "custom-socks" || it["protocol"] == "api" })
+        assertEquals(setOf("tun-in", "socks-in", "http-in"), inbounds.mapNotNull { it["tag"] as? String }.toSet())
 
         val outbounds = root["outbounds"] as List<Map<String, Any?>>
         assertTrue(outbounds.any { it["tag"] == "dns-out" && it["protocol"] == "dns" })
         assertTrue(outbounds.any { it["tag"] == "blackhole" })
         assertTrue(outbounds.any { it["tag"] == "direct" })
+        val proxyOut = outbounds.first { it["tag"] == "proxy" }
+        val tlsSettings = ((proxyOut["streamSettings"] as Map<String, Any?>)["tlsSettings"] as Map<String, Any?>)
+        assertEquals(false, tlsSettings["allowInsecure"])
 
         val routing = root["routing"] as Map<String, Any?>
+        assertEquals("IPIfNonMatch", routing["domainStrategy"])
         val rules = routing["rules"] as List<Map<String, Any?>>
         assertTrue(rules.any {
             it["outboundTag"] == "dns-out" &&
@@ -257,7 +261,8 @@ class AeroTunnelPhase4Test {
             lockProxy = false,
             lockSni = false
         )
-        assertTrue(AeroMainViewModel.isProfileLockReadOnly(masterLocked, isImportedLocked = false))
+        assertFalse(AeroMainViewModel.isProfileLockReadOnly(masterLocked, isImportedLocked = false))
+        assertTrue(AeroMainViewModel.isProfileLockReadOnly(masterLocked, isImportedLocked = true))
         assertFalse(AeroMainViewModel.canModifyPayload(masterLocked))
         assertFalse(AeroMainViewModel.canModifyServer(masterLocked))
         assertFalse(AeroMainViewModel.canModifyProxy(masterLocked))
