@@ -223,11 +223,13 @@ class ExampleUnitTest {
         assertEquals("obfsSecret", hy2.obfsPassword)
         assertEquals("20000-50000", hy2.portHopping)
         assertEquals("www.bing.com", hy2.sni)
+        assertFalse(hy2.allowInsecure)
 
         val slowUdpUri = "hysteria://udp.evozi.net:443?protocol=udp&upmbps=50&downmbps=100&auth=slowAuth&obfsParam=xplusPass&peer=www.bing.com&insecure=1&alpn=h3&version=slowudp#HttpInjector-SlowUDP"
         val slowUdp = AeroServerParser.parseFromTextOrUri(slowUdpUri)
         assertNotNull(slowUdp)
         assertEquals("SLOWUDP", slowUdp!!.protocol)
+        assertFalse(slowUdp.allowInsecure)
         assertEquals("slowAuth", slowUdp.password)
         assertEquals("xplusPass", slowUdp.obfsPassword)
         assertEquals(50, slowUdp.upMbps)
@@ -274,11 +276,11 @@ class ExampleUnitTest {
             authorNote = "Config oficial SATA v5"
         )
 
-        val exported = lockedProfile.toArgJson(encryptIfLocked = true)
-        assertTrue(exported.startsWith("AERO_LOCKED_V5:"))
+        val exported = lockedProfile.toArgJson(encryptIfLocked = true, exportPassword = "TestPass123!")
+        assertTrue(exported.startsWith("AERO_LOCKED_V6:"))
         assertFalse(exported.contains("secret-bughost.net"))
 
-        val decrypted = AeroProfile.fromArgJson(exported)
+        val decrypted = AeroProfile.fromArgJson(exported, importPassword = "TestPass123!")
         assertNotNull(decrypted)
         assertEquals(lockedProfile, decrypted)
     }

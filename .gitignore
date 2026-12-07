@@ -12,6 +12,7 @@ app/build/
 .cxx/
 *.jks
 *.keystore
+keystore.properties
 app/google-services.json
 *.apk
 .kotlin/

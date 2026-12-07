@@ -361,7 +361,7 @@ class AeroVpnService : VpnService() {
         lifecycleMutex.withLock {
             if (sessionGen.get() != currentGen) return false
             withContext(Dispatchers.IO) {
-                cleanupTunnelResources(unregisterWatcher = !keepNetworkWatcher)
+                cleanupTunnelResources(unregisterWatcher = !keepNetworkWatcher, stopHotshare = false)
             }
         }
         if (sessionGen.get() != currentGen) return false
@@ -1163,7 +1163,10 @@ class AeroVpnService : VpnService() {
         notificationManager.update(title, text)
     }
 
-    private fun cleanupTunnelResources(unregisterWatcher: Boolean = true) {
+    private fun cleanupTunnelResources(
+        unregisterWatcher: Boolean = true,
+        stopHotshare: Boolean = true
+    ) {
         if (unregisterWatcher) {
             unregisterNetworkWatcher()
             AeroVpnLaunchStore.clearLaunchConfig(this)
@@ -1175,7 +1178,9 @@ class AeroVpnService : VpnService() {
         sshTunnel.disconnect()
         AeroPcapWriter.stop()
         AeroPcapOverIpServer.stop()
-        NetworkTools.AeroWifiProxyServer.stop()
+        if (stopHotshare) {
+            NetworkTools.AeroWifiProxyServer.stop()
+        }
         runCatching { tunInterface?.close() }
         tunInterface = null
         activeLocalHttpProxyPort = -1

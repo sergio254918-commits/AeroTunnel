@@ -384,11 +384,11 @@ class AeroTunnelProSuiteTest {
         assertFalse(profile.isExpired("2026-11-23"))
         assertTrue(profile.isExpired("2028-01-01"))
 
-        val exported = profile.toArgJson(encryptIfLocked = true)
-        assertTrue(exported.startsWith("AERO_LOCKED_V5:"))
+        val exported = profile.toArgJson(encryptIfLocked = true, exportPassword = "TestPass123!")
+        assertTrue(exported.startsWith("AERO_LOCKED_V6:"))
         assertFalse(exported.contains("vip.ssh.net"))
 
-        val imported = AeroProfile.fromArgJson(exported)
+        val imported = AeroProfile.fromArgJson(exported, importPassword = "TestPass123!")
         assertNotNull(imported)
         assertEquals(profile, imported)
         assertEquals("vip.ssh.net", imported!!.embeddedServer?.host)

@@ -54,17 +54,17 @@ class AeroTunnelPhase6Test {
 
         val plainArg = unlocked.toArgJson(encryptIfLocked = true)
         assertTrue(plainArg.contains("\"app\": \"AERO_TUNNEL_PRO\""))
-        assertTrue(plainArg.contains("\"version\": 5"))
+        assertTrue(plainArg.contains("\"version\": 6"))
         val parsedUnlocked = AeroProfile.fromArgJson(plainArg)
         assertNotNull(parsedUnlocked)
         assertEquals(unlocked, parsedUnlocked)
 
-        // Locked V5 profile encrypts with AES-256-GCM and round-trips cleanly
+        // Locked V6 profile encrypts with PBKDF2 + AES-256-GCM and round-trips cleanly
         val locked = unlocked.copy(isLocked = true, lockPayload = true, expiryDate = "2099-12-31")
-        val encryptedArg = locked.toArgJson(encryptIfLocked = true)
-        assertTrue(encryptedArg.startsWith("AERO_LOCKED_V5:"))
+        val encryptedArg = locked.toArgJson(encryptIfLocked = true, exportPassword = "TestPass123!")
+        assertTrue(encryptedArg.startsWith("AERO_LOCKED_V6:"))
         assertFalse(encryptedArg.contains("alpha.example.com"))
-        val parsedLocked = AeroProfile.fromArgJson(encryptedArg)
+        val parsedLocked = AeroProfile.fromArgJson(encryptedArg, importPassword = "TestPass123!")
         assertEquals(locked, parsedLocked)
 
         // Partial legacy JSON with unknown keys and out-of-range values normalizes cleanly

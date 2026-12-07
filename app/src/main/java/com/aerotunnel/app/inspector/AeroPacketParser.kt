@@ -522,6 +522,8 @@ object AeroPacketParser {
         val reqRd = dnsReq[2].toInt() and 0x01
         dnsResp[2] = (0x80 or reqRd).toByte() // QR=1, Opcode=0, RD=reqRd
         dnsResp[3] = 0x83.toByte()          // RA=1, RCODE=3 (NXDOMAIN)
+        dnsResp[4] = 0
+        dnsResp[5] = if (questionEnd > 12) 1 else 0 // QDCOUNT = 1 (solo se copia la primera pregunta)
         dnsResp[6] = 0
         dnsResp[7] = 0 // ANCOUNT = 0
         dnsResp[8] = 0

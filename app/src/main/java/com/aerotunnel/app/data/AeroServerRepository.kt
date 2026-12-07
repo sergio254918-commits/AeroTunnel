@@ -166,7 +166,7 @@ object AeroServerRepository {
                     grpcMode = doc.getString("grpcMode") ?: "gun",
                     tls = doc.getBoolean("tls") ?: true,
                     sni = doc.getString("sni") ?: "",
-                    allowInsecure = doc.getBoolean("allowInsecure") ?: false,
+                    allowInsecure = false,
                     wgPrivateKey = doc.getString("wgPrivateKey") ?: "",
                     wgPublicKey = doc.getString("wgPublicKey") ?: "",
                     wgAddress = doc.getString("wgAddress") ?: "10.66.66.2/32",

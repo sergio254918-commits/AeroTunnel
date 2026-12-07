@@ -483,7 +483,7 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
             return false
         }
         val importedHasLock = imported.hasAnyLock()
-        val emb = imported.embeddedServer
+        val emb = imported.embeddedServer?.copy(allowInsecure = false)
         val nextState = _uiState.updateAndGet { state ->
             val updatedCustom = if (emb != null) {
                 state.customServers.filterNot { it.id == emb.id } + emb
@@ -645,20 +645,23 @@ class AeroMainViewModel(application: Application) : AndroidViewModel(application
         addLog("[SSH TOFU] Huellas de servidores conocidas borradas [OK]")
     }
 
-    fun buildExportArgJson(): String {
+    fun buildExportArgJson(exportPassword: String = ""): String {
         val state = _uiState.value
-        return state.profile.copy(embeddedServer = state.activeServer).toArgJson()
+        return state.profile.copy(embeddedServer = state.activeServer).toArgJson(exportPassword = exportPassword)
     }
 
-    fun exportCurrentProfileArg(): Pair<File, String> {
+    fun exportCurrentProfileArg(exportPassword: String = ""): Pair<File, String> {
         val state = _uiState.value
         val profileWithServer = state.profile.copy(embeddedServer = state.activeServer)
-        val file = prefs.exportArgFile(profileWithServer)
-        return file to profileWithServer.toArgJson()
+        val file = prefs.exportArgFile(profileWithServer, exportPassword = exportPassword)
+        return file to profileWithServer.toArgJson(exportPassword = exportPassword)
     }
 
-    fun tryReadLocalArgFallback(): AeroProfile? =
-        runCatching { prefs.readExportedArgFile() }.getOrNull()
+    fun readLocalArgRaw(): String? =
+        runCatching { prefs.readExportedArgRaw() }.getOrNull()
+
+    fun tryReadLocalArgFallback(importPassword: String = ""): AeroProfile? =
+        runCatching { prefs.readExportedArgFile(importPassword = importPassword) }.getOrNull()
 
     fun toggleRecordPcap(enabled: Boolean, isVpnConnected: Boolean): Boolean {
         updateProfile { it.copy(recordPcap = enabled) }

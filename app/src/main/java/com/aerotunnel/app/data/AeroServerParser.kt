@@ -334,7 +334,7 @@ object AeroServerParser {
             grpcMode = grpcMode,
             tls = tls,
             sni = sni,
-            allowInsecure = (queryParams["allowInsecure"] ?: "0") == "1",
+            allowInsecure = false,
             realityPublicKey = queryParams["pbk"].orEmpty(),
             realityShortId = queryParams["sid"].orEmpty(),
             realityFingerprint = (queryParams["fp"] ?: "chrome").ifBlank { "chrome" },
@@ -376,7 +376,6 @@ object AeroServerParser {
         val obfs = query["obfs"].orEmpty()
         val obfsPwd = (query["obfs-password"] ?: query["obfsParam"]).orEmpty()
         val mport = (query["mport"] ?: inlineHop).orEmpty()
-        val insecure = (query["insecure"] ?: "0") == "1"
         val name = fragName.ifBlank { "Hysteria2 • $host" }
 
         return AeroServer(
@@ -393,7 +392,7 @@ object AeroServerParser {
             network = "udp",
             tls = true,
             sni = sni,
-            allowInsecure = insecure,
+            allowInsecure = false,
             obfsType = obfs,
             obfsPassword = obfsPwd,
             portHopping = mport,
@@ -437,7 +436,7 @@ object AeroServerParser {
             network = transportProto,
             tls = true,
             sni = sni,
-            allowInsecure = (query["insecure"] ?: "0") == "1",
+            allowInsecure = false,
             obfsType = if (obfsPwd.isNotBlank()) "xplus" else "",
             obfsPassword = obfsPwd,
             portHopping = mport,

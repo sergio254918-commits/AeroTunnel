@@ -22,19 +22,30 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -110,6 +121,9 @@ private fun AeroTunnelAppContent(
     val isPreview = LocalInspectionMode.current
     val scope = rememberCoroutineScope()
     val profile = uiState.profile
+    var pendingExportAction by remember { mutableStateOf<String?>(null) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var pendingImportRaw by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     BackHandler(enabled = uiState.activeSubScreen != AeroSubScreen.NONE) {
         vm?.setSubScreen(AeroSubScreen.NONE)
@@ -176,14 +190,29 @@ private fun AeroTunnelAppContent(
         }
     }
 
-    fun handleImportedProfile(imported: AeroProfile, sourceLabel: String) {
+    fun handleImportedProfile(imported: AeroProfile, sourceLabel: String, rawSource: String = "") {
         val applied = vm?.applyImportedProfile(imported, sourceLabel) ?: false
         if (!applied) {
             Toast.makeText(context, "Perfil .arg expirado (${imported.expiryDate})", Toast.LENGTH_LONG).show()
             return
         }
+        if (rawSource.isNotBlank() && AeroProfile.isLegacyLockedArg(rawSource)) {
+            vm?.addLog("[Perfil .arg] Formato legacy V4/V5 importado; re-exporta con contraseña (V6 PBKDF2).")
+        }
         Toast.makeText(context, "Perfil .arg importado con éxito", Toast.LENGTH_SHORT).show()
         reconnectIfActive("perfil .arg importado")
+    }
+
+    fun copyArgToClipboard(jsonPayload: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText("AeroTunnel .arg", jsonPayload).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+        }
+        clipboard.setPrimaryClip(clip)
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -200,11 +229,13 @@ private fun AeroTunnelAppContent(
     val exportArgFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
+        val exportPwd = pendingExportPassword ?: ""
+        pendingExportPassword = null
         if (uri != null && vm != null) {
             scope.launch {
                 val savedOk = withContext(Dispatchers.IO) {
-                    val payloadJson = vm.buildExportArgJson()
                     runCatching {
+                        val payloadJson = vm.buildExportArgJson(exportPassword = exportPwd)
                         context.contentResolver.openOutputStream(uri)?.use { stream ->
                             stream.write(payloadJson.toByteArray(Charsets.UTF_8))
                         } != null
@@ -225,16 +256,22 @@ private fun AeroTunnelAppContent(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val imported = withContext(Dispatchers.IO) {
-                    val raw = runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
                         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                     }.getOrNull()
-                    raw?.let { AeroProfile.fromArgJson(it) }
                 }
-                if (imported != null) {
-                    handleImportedProfile(imported, "archivo")
+                if (raw != null && AeroProfile.isPasswordProtectedArg(raw)) {
+                    pendingImportRaw = raw to "archivo"
                 } else {
-                    Toast.makeText(context, "El archivo seleccionado no es un perfil .arg válido", Toast.LENGTH_SHORT).show()
+                    val imported = withContext(Dispatchers.IO) {
+                        raw?.let { AeroProfile.fromArgJson(it) }
+                    }
+                    if (imported != null) {
+                        handleImportedProfile(imported, "archivo", raw.orEmpty())
+                    } else {
+                        Toast.makeText(context, "El archivo seleccionado no es un perfil .arg válido", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -735,7 +772,7 @@ private fun AeroTunnelAppContent(
                                     onRefreshApps = { vm?.refreshInstalledApps() },
                                     onToggleLockProfile = {
                                         if (vm?.toggleLockProfile(it) == true) {
-                                            vm.addLog("[Perfil .arg v5] Bloqueo AES-256-GCM: ${if (it) "ACTIVO" else "DESACTIVADO"}")
+                                            vm.addLog("[Perfil .arg v6] Bloqueo AES-256-GCM: ${if (it) "ACTIVO" else "DESACTIVADO"}")
                                         }
                                     },
                                     onToggleGranularLock = { lockField, state ->
@@ -750,21 +787,17 @@ private fun AeroTunnelAppContent(
                                     onExportArg = {
                                         val currentVm = vm
                                         if (currentVm != null) {
-                                            scope.launch {
-                                                val (file, jsonPayload) = withContext(Dispatchers.IO) {
-                                                    currentVm.exportCurrentProfileArg()
-                                                }
-                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                val clip = ClipData.newPlainText("AeroTunnel .arg", jsonPayload).apply {
-                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                        description.extras = PersistableBundle().apply {
-                                                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                                                        }
+                                            if (currentVm.uiState.value.profile.hasAnyLock()) {
+                                                pendingExportAction = "clipboard"
+                                            } else {
+                                                scope.launch {
+                                                    val (file, jsonPayload) = withContext(Dispatchers.IO) {
+                                                        currentVm.exportCurrentProfileArg()
                                                     }
+                                                    copyArgToClipboard(jsonPayload)
+                                                    currentVm.addLog("[Perfil .arg] Exportado en ${file.name} y copiado al portapapeles [OK]")
+                                                    Toast.makeText(context, "Perfil .arg exportado y copiado", Toast.LENGTH_SHORT).show()
                                                 }
-                                                clipboard.setPrimaryClip(clip)
-                                                currentVm.addLog("[Perfil .arg] Exportado en ${file.name} y copiado al portapapeles [OK]")
-                                                Toast.makeText(context, "Perfil .arg exportado y copiado", Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     },
@@ -775,20 +808,46 @@ private fun AeroTunnelAppContent(
                                             ?.getItemAt(0)
                                             ?.text
                                             ?.toString()
+                                            ?.takeIf { it.isNotBlank() }
                                         scope.launch {
-                                            val imported = withContext(Dispatchers.IO) {
-                                                (if (!clipText.isNullOrBlank()) AeroProfile.fromArgJson(clipText) else null)
-                                                    ?: vm?.tryReadLocalArgFallback()
+                                            if (clipText != null && AeroProfile.isPasswordProtectedArg(clipText)) {
+                                                pendingImportRaw = clipText to "portapapeles"
+                                                return@launch
                                             }
-                                            if (imported != null) {
-                                                handleImportedProfile(imported, "portapapeles/local")
+                                            val fromClip = if (clipText != null) {
+                                                withContext(Dispatchers.IO) { AeroProfile.fromArgJson(clipText) }
                                             } else {
-                                                Toast.makeText(context, "No se encontró perfil .arg para importar", Toast.LENGTH_SHORT).show()
+                                                null
+                                            }
+                                            if (fromClip != null) {
+                                                handleImportedProfile(fromClip, "portapapeles", clipText.orEmpty())
+                                                return@launch
+                                            }
+                                            val localRaw = withContext(Dispatchers.IO) { vm?.readLocalArgRaw() }
+                                            if (localRaw != null && AeroProfile.isPasswordProtectedArg(localRaw)) {
+                                                pendingImportRaw = localRaw to "local"
+                                            } else {
+                                                val fromLocal = if (localRaw != null) {
+                                                    withContext(Dispatchers.IO) { AeroProfile.fromArgJson(localRaw) }
+                                                } else {
+                                                    null
+                                                }
+                                                if (fromLocal != null) {
+                                                    handleImportedProfile(fromLocal, "local", localRaw.orEmpty())
+                                                } else {
+                                                    Toast.makeText(context, "No se encontró perfil .arg para importar", Toast.LENGTH_SHORT).show()
+                                                }
                                             }
                                         }
                                     },
                                     onExportArgFile = {
-                                        exportArgFileLauncher.launch("aerotunnel_profile.arg")
+                                        val currentVm = vm
+                                        if (currentVm != null && currentVm.uiState.value.profile.hasAnyLock()) {
+                                            pendingExportAction = "file"
+                                        } else {
+                                            pendingExportPassword = ""
+                                            exportArgFileLauncher.launch("aerotunnel_profile.arg")
+                                        }
                                     },
                                     onImportArgFile = {
                                         importArgFileLauncher.launch(arrayOf("*/*"))
@@ -865,6 +924,136 @@ private fun AeroTunnelAppContent(
             onDismiss = { vm?.setShowServerSelector(false) }
         )
     }
+
+    if (pendingExportAction != null) {
+        val exportMode = pendingExportAction
+        ArgPasswordDialog(
+            isImport = false,
+            onDismiss = { pendingExportAction = null },
+            onConfirm = { pwd ->
+                pendingExportAction = null
+                when (exportMode) {
+                    "clipboard" -> {
+                        val currentVm = vm ?: return@ArgPasswordDialog
+                        scope.launch {
+                            val (file, jsonPayload) = withContext(Dispatchers.IO) {
+                                currentVm.exportCurrentProfileArg(exportPassword = pwd)
+                            }
+                            copyArgToClipboard(jsonPayload)
+                            currentVm.addLog("[Perfil .arg v6] Exportado en ${file.name} y copiado al portapapeles [OK]")
+                            Toast.makeText(context, "Perfil .arg v6 exportado y copiado", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    "file" -> {
+                        pendingExportPassword = pwd
+                        exportArgFileLauncher.launch("aerotunnel_profile.arg")
+                    }
+                }
+            }
+        )
+    }
+
+    if (pendingImportRaw != null) {
+        val (rawArg, sourceLabel) = pendingImportRaw!!
+        ArgPasswordDialog(
+            isImport = true,
+            onDismiss = { pendingImportRaw = null },
+            onConfirm = { pwd ->
+                scope.launch {
+                    val imported = withContext(Dispatchers.IO) {
+                        AeroProfile.fromArgJson(rawArg, importPassword = pwd)
+                    }
+                    if (imported != null) {
+                        pendingImportRaw = null
+                        handleImportedProfile(imported, sourceLabel, rawArg)
+                    } else {
+                        Toast.makeText(context, "Contraseña incorrecta o perfil .arg dañado", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ArgPasswordDialog(
+    isImport: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (isImport) "Contraseña de perfil .arg v6" else "Proteger perfil .arg (V6 PBKDF2)")
+        },
+        text = {
+            Column {
+                Text(
+                    text = if (isImport) {
+                        "Este perfil está cifrado con PBKDF2 + AES-256-GCM. Ingresa su contraseña para desbloquearlo."
+                    } else {
+                        "Define una contraseña (mínimo 8 caracteres) para cifrar los candados de este perfil .arg."
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Contraseña") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!isImport) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it },
+                        label = { Text("Confirmar contraseña") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val cleanPwd = password.trim()
+                    if (cleanPwd.isEmpty()) {
+                        Toast.makeText(context, "Ingresa la contraseña", Toast.LENGTH_SHORT).show()
+                        return@TextButton
+                    }
+                    if (!isImport) {
+                        if (cleanPwd.length < 8) {
+                            Toast.makeText(context, "Usa al menos 8 caracteres", Toast.LENGTH_SHORT).show()
+                            return@TextButton
+                        }
+                        if (cleanPwd != confirmPassword.trim()) {
+                            Toast.makeText(context, "Las contraseñas no coinciden", Toast.LENGTH_SHORT).show()
+                            return@TextButton
+                        }
+                    }
+                    onConfirm(cleanPwd)
+                }
+            ) {
+                Text(if (isImport) "IMPORTAR" else "EXPORTAR")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("CANCELAR")
+            }
+        }
+    )
 }
 
 @Composable

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -7,6 +9,26 @@ plugins {
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
+
+val keystoreProperties = Properties().apply {
+    val propsFile = rootProject.file("keystore.properties")
+    if (propsFile.exists()) propsFile.inputStream().use { load(it) }
+}
+
+val releaseStorePath = keystoreProperties.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("AERO_KEYSTORE_PATH")
+val releaseStorePassword = keystoreProperties.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("AERO_KEYSTORE_PASSWORD")
+val releaseKeyAlias = keystoreProperties.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("AERO_KEY_ALIAS")
+val releaseKeyPassword = keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("AERO_KEY_PASSWORD")
+    ?: releaseStorePassword
+val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    file(releaseStorePath).exists() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.aerotunnel.app"
@@ -25,19 +47,12 @@ android {
     }
 
     signingConfigs {
-        val ksPath = System.getenv("AERO_KEYSTORE_PATH")
-        val ksPass = System.getenv("AERO_KEYSTORE_PASSWORD")
-        val ksAlias = System.getenv("AERO_KEY_ALIAS")
-        val keyPass = System.getenv("AERO_KEY_PASSWORD")
-        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !keyPass.isNullOrBlank()) {
-            val ksFile = file(ksPath)
-            if (ksFile.exists()) {
-                create("release") {
-                    storeFile = ksFile
-                    storePassword = ksPass
-                    keyAlias = ksAlias
-                    keyPassword = keyPass
-                }
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }

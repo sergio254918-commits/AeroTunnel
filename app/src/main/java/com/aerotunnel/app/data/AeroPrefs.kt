@@ -26,7 +26,9 @@ import java.security.SecureRandom
 import java.time.LocalDate
 import java.util.Base64
 import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 @Serializable
@@ -100,11 +102,11 @@ data class AeroProfile(
         return cleanToday > cleanExp
     }
 
-    fun toArgJson(encryptIfLocked: Boolean = true): String {
+    fun toArgJson(encryptIfLocked: Boolean = true, exportPassword: String = ""): String {
         val encodedProfile = prettyArgJson.encodeToJsonElement(serializer(), this).jsonObject
         val envelope = buildJsonObject {
             put("app", "AERO_TUNNEL_PRO")
-            put("version", 5)
+            put("version", 6)
             encodedProfile.forEach { (key, value) ->
                 if (key == "embeddedServer" && value is JsonNull) return@forEach
                 put(key, value)
@@ -112,7 +114,8 @@ data class AeroProfile(
         }
         val plainJson = prettyArgJson.encodeToString(JsonObject.serializer(), envelope)
         return if (encryptIfLocked && hasAnyLock()) {
-            LOCKED_PREFIX_V5 + encryptAesGcm(plainJson.toByteArray(Charsets.UTF_8))
+            require(exportPassword.isNotBlank()) { "Se requiere contraseña para exportar perfil .arg bloqueado" }
+            LOCKED_PREFIX_V6 + encryptAesGcmV6(plainJson.toByteArray(Charsets.UTF_8), exportPassword)
         } else {
             plainJson
         }
@@ -121,13 +124,24 @@ data class AeroProfile(
     companion object {
         private const val LOCKED_PREFIX_V4 = "AERO_LOCKED_V4:"
         private const val LOCKED_PREFIX_V5 = "AERO_LOCKED_V5:"
+        private const val LOCKED_PREFIX_V6 = "AERO_LOCKED_V6:"
         private val LOCK_KEY_V4 = "AeroTunnelPro-Evozi-2026-Key".toByteArray(Charsets.UTF_8)
         private const val LOCK_SEED_V5 = "AeroTunnelPro-Evozi-Custom-AES256GCM-2026-SATA"
+        private const val PBKDF2_ITERATIONS = 210_000
+        private const val PBKDF2_SALT_LEN = 16
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
         private val DATE_ISO_REGEX = Regex("\\d{4}-\\d{2}-\\d{2}")
         private const val DEFAULT_PAYLOAD =
             "CONNECT [host_port] HTTP/1.1[crlf]\nHost: cdn.aerotunnel.net[crlf]"
+
+        fun isPasswordProtectedArg(raw: String): Boolean =
+            raw.trim().startsWith(LOCKED_PREFIX_V6)
+
+        fun isLegacyLockedArg(raw: String): Boolean {
+            val trimmed = raw.trim()
+            return trimmed.startsWith(LOCKED_PREFIX_V5) || trimmed.startsWith(LOCKED_PREFIX_V4)
+        }
 
         @OptIn(ExperimentalSerializationApi::class)
         private val prettyArgJson: Json = Json {
@@ -144,30 +158,54 @@ data class AeroProfile(
             isLenient = true
         }
 
-        private fun aesKeyV5(): SecretKeySpec {
+        private fun deriveKeyV6(password: String, salt: ByteArray): SecretKeySpec {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
+            return try {
+                SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+            } finally {
+                spec.clearPassword()
+            }
+        }
+
+        private fun encryptAesGcmV6(plainBytes: ByteArray, password: String): String {
+            val rng = SecureRandom()
+            val salt = ByteArray(PBKDF2_SALT_LEN).also { rng.nextBytes(it) }
+            val iv = ByteArray(GCM_IV_LEN).also { rng.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, deriveKeyV6(password, salt), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val encrypted = cipher.doFinal(plainBytes)
+            val combined = ByteArray(salt.size + iv.size + encrypted.size)
+            System.arraycopy(salt, 0, combined, 0, salt.size)
+            System.arraycopy(iv, 0, combined, salt.size, iv.size)
+            System.arraycopy(encrypted, 0, combined, salt.size + iv.size, encrypted.size)
+            return Base64.getEncoder().encodeToString(combined)
+        }
+
+        private fun decryptAesGcmV6(encoded: String, password: String): String {
+            require(password.isNotBlank()) { "Contraseña requerida para perfil .arg v6" }
+            val combined = Base64.getDecoder().decode(encoded.trim())
+            require(combined.size > PBKDF2_SALT_LEN + GCM_IV_LEN) { "Invalid V6 ciphertext" }
+            val salt = combined.copyOfRange(0, PBKDF2_SALT_LEN)
+            val iv = combined.copyOfRange(PBKDF2_SALT_LEN, PBKDF2_SALT_LEN + GCM_IV_LEN)
+            val cipherBytes = combined.copyOfRange(PBKDF2_SALT_LEN + GCM_IV_LEN, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, deriveKeyV6(password, salt), GCMParameterSpec(GCM_TAG_BITS, iv))
+            return String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+        }
+
+        private fun aesKeyV5Legacy(): SecretKeySpec {
             val digest = MessageDigest.getInstance("SHA-256").digest(LOCK_SEED_V5.toByteArray(Charsets.UTF_8))
             return SecretKeySpec(digest, "AES")
         }
 
-        private fun encryptAesGcm(plainBytes: ByteArray): String {
-            val iv = ByteArray(GCM_IV_LEN)
-            SecureRandom().nextBytes(iv)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, aesKeyV5(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val encrypted = cipher.doFinal(plainBytes)
-            val combined = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
-            return Base64.getEncoder().encodeToString(combined)
-        }
-
-        private fun decryptAesGcm(encoded: String): String {
+        private fun decryptAesGcmV5Legacy(encoded: String): String {
             val combined = Base64.getDecoder().decode(encoded.trim())
             require(combined.size > GCM_IV_LEN) { "Invalid V5 ciphertext" }
             val iv = combined.copyOfRange(0, GCM_IV_LEN)
             val cipherBytes = combined.copyOfRange(GCM_IV_LEN, combined.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, aesKeyV5(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.init(Cipher.DECRYPT_MODE, aesKeyV5Legacy(), GCMParameterSpec(GCM_TAG_BITS, iv))
             return String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
         }
 
@@ -175,11 +213,14 @@ data class AeroProfile(
             (data[i].toInt() xor LOCK_KEY_V4[i % LOCK_KEY_V4.size].toInt()).toByte()
         }
 
-        fun fromArgJson(raw: String): AeroProfile? = runCatching {
+        fun fromArgJson(raw: String, importPassword: String = ""): AeroProfile? = runCatching {
             val trimmed = raw.trim()
             val jsonSource = when {
+                trimmed.startsWith(LOCKED_PREFIX_V6) -> {
+                    decryptAesGcmV6(trimmed.removePrefix(LOCKED_PREFIX_V6), importPassword)
+                }
                 trimmed.startsWith(LOCKED_PREFIX_V5) -> {
-                    decryptAesGcm(trimmed.removePrefix(LOCKED_PREFIX_V5))
+                    decryptAesGcmV5Legacy(trimmed.removePrefix(LOCKED_PREFIX_V5))
                 }
                 trimmed.startsWith(LOCKED_PREFIX_V4) -> {
                     val payloadB64 = trimmed.removePrefix(LOCKED_PREFIX_V4).trim()
@@ -517,18 +558,23 @@ class AeroPrefs(private val context: Context) : SshHostKeyStore {
     internal fun encodeCustomServersJson(list: List<AeroServer>): String =
         storageJson.encodeToString(serverListSerializer, list.map { it.withEncryptedSecrets() })
 
-    fun exportArgFile(profile: AeroProfile): File {
+    fun exportArgFile(profile: AeroProfile, exportPassword: String = ""): File {
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
         val file = File(dir, "aerotunnel_profile.arg")
-        file.writeText(profile.toArgJson())
+        file.writeText(profile.toArgJson(exportPassword = exportPassword))
         return file
     }
 
-    fun readExportedArgFile(): AeroProfile? {
+    fun readExportedArgRaw(): String? {
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
         val file = File(dir, "aerotunnel_profile.arg")
         if (!file.exists()) return null
-        return AeroProfile.fromArgJson(file.readText())
+        return file.readText()
+    }
+
+    fun readExportedArgFile(importPassword: String = ""): AeroProfile? {
+        val raw = readExportedArgRaw() ?: return null
+        return AeroProfile.fromArgJson(raw, importPassword = importPassword)
     }
 }
 
